@@ -1,0 +1,30 @@
+# Gradle & Android build artifacts
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# Signing secrets & build outputs
+keystore.properties
+android/keystore.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# Python venv & caches
+step0_probe/.venv/
+__pycache__/
+*.pyc
+
+# Local backups & third-party protocol reference copies (kept local, excluded from GitHub)
+backups/
+reference/
+
+# OS & crash logs
+.DS_Store
+Thumbs.db
+hs_err_pid*.log
+replay_pid*.log

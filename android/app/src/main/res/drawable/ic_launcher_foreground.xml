@@ -1,0 +1,28 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Ambient Glacier ring glow -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M66.93,36.20 A22,22 0 1,1 41.07,36.20"
+        android:strokeColor="#3338BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="9.0" />
+    <!-- Precision Glacier Blue meter ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M66.93,36.20 A22,22 0 1,1 41.07,36.20"
+        android:strokeColor="#FF38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.6" />
+    <!-- Emerald live telemetry beacon dot -->
+    <path
+        android:fillColor="#FF10B981"
+        android:pathData="M54,28.8 A3.2,3.2 0 1,1 53.99,28.8 Z" />
+    <!-- High-contrast central energy bolt -->
+    <path
+        android:fillColor="#FFF1F5F9"
+        android:pathData="M55.5,42.5 L47.0,56.5 H53.0 L51.8,67.5 L61.0,53.5 H54.8 Z" />
+</vector>
