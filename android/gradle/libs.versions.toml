@@ -34,7 +34,6 @@ androidx-datastore-tink = { group = "androidx.datastore", name = "datastore-tink
 tink-android = { group = "com.google.crypto.tink", name = "tink-android", version.ref = "tink" }
 
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
-androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
 androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }

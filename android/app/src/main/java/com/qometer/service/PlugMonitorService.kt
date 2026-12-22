@@ -23,6 +23,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -36,6 +39,11 @@ class PlugMonitorService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var monitorJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        _isRunning.value = true
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -93,7 +101,7 @@ class PlugMonitorService : Service() {
                     }
                     is TransportConnectionState.Switching ->
                         if (conn.targetRelayOn) "Switching relay ON..." else "Switching relay OFF..."
-                    is TransportConnectionState.Connecting, TransportConnectionState.Scanning ->
+                    is TransportConnectionState.Connecting ->
                         "Connecting over Bluetooth..."
                     is TransportConnectionState.Disconnected, TransportConnectionState.Idle ->
                         "Waiting for plug in Bluetooth range..."
@@ -105,7 +113,9 @@ class PlugMonitorService : Service() {
                     lastText = text
                     lastNotifyMs = now
                     lastRelay = reading?.relayOn
-                    nm?.notify(NOTIFICATION_ID, buildNotification(text, plugLabel))
+                    runCatching {
+                        nm?.notify(NOTIFICATION_ID, buildNotification(text, plugLabel))
+                    }
                     QOQuickTileService.requestSync(applicationContext)
                 }
             }
@@ -115,6 +125,7 @@ class PlugMonitorService : Service() {
     }
 
     override fun onDestroy() {
+        _isRunning.value = false
         monitorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -156,6 +167,9 @@ class PlugMonitorService : Service() {
         private const val CHANNEL_ID = "qometer_monitor"
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP = "com.qometer.action.STOP_MONITOR"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
         fun hasRequiredBlePermissions(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

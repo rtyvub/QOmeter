@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlugEventEntity::class,
     ],
     version = 2,
-    exportSchema = false,
+    exportSchema = true,
 )
 abstract class QometerDatabase : RoomDatabase() {
     abstract fun powerSampleDao(): PowerSampleDao

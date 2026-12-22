@@ -1,6 +1,15 @@
 package com.qometer.ui
 
+import android.Manifest
+import android.content.Intent
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.ui.platform.LocalContext
+import com.qometer.ble.WifiScanOutcome
+import com.qometer.ble.WifiScannerHelper
+import com.qometer.ble.WifiSsidCandidate
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -103,8 +112,8 @@ fun SetupScreen(
     onUpdatePlugLabel: (String) -> Unit,
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
-    onImportPlug: (mac: String, name: String?, key: String) -> Unit,
-    onProvisionNewKey: (mac: String, name: String?, ssid: String, password: String, key: String) -> Unit,
+    onImportPlug: (mac: String, name: String?, key: String, clearHistory: Boolean) -> Unit,
+    onProvisionNewKey: (mac: String, name: String?, ssid: String, password: String, key: String, clearHistory: Boolean) -> Unit,
     onSelectTariffPreset: (TariffPresetId) -> Unit,
     onUpdateTariffDetails: (
         flatRateInr: Double?,
@@ -116,10 +125,12 @@ fun SetupScreen(
     ) -> Unit,
     onCaptureZeroOffset: () -> Unit,
     onPreviewCalibrationGain: (Double) -> Double?,
-    onCalibrateKnownLoad: (Double) -> Unit,
+    onCalibrateKnownLoad: (Double, Double) -> Unit,
     onResetCalibration: () -> Unit,
+    onForgetPlugAndHistory: () -> Unit = {},
 ) {
     val colors = QOTheme.colors
+    val context = LocalContext.current
     var selectedTab by rememberSaveable(config.isConfigured) {
         mutableIntStateOf(if (config.isConfigured) 1 else 0)
     }
@@ -141,6 +152,55 @@ fun SetupScreen(
     var diagnosticsExpanded by rememberSaveable { mutableStateOf(false) }
     var activeHelp by remember { mutableStateOf<HelpTopic?>(null) }
     var pendingCalibration by remember { mutableStateOf<CalibrationConfirmation?>(null) }
+    var pendingPlugSwitchAction by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
+    var confirmForgetPlug by remember { mutableStateOf(false) }
+    var wifiCandidates by remember { mutableStateOf<List<WifiSsidCandidate>?>(null) }
+    var wifiDetectHint by remember { mutableStateOf<String?>(null) }
+
+    fun runWifiScan() {
+        when (val outcome = WifiScannerHelper.scanNearby24Ghz(context)) {
+            is WifiScanOutcome.Ready -> {
+                if (outcome.candidates.isEmpty()) {
+                    wifiDetectHint = "No 2.4 GHz networks cached yet. Make sure Wi-Fi + Location are ON, or type the SSID manually."
+                } else {
+                    wifiDetectHint = null
+                    wifiCandidates = outcome.candidates
+                }
+            }
+            WifiScanOutcome.LocationDisabled -> {
+                wifiDetectHint = "Android requires phone Location to be toggled ON to read Wi-Fi names."
+            }
+            WifiScanOutcome.WifiDisabled -> {
+                wifiDetectHint = "Turn phone Wi-Fi ON first so QOmeter can list 2.4 GHz networks."
+            }
+            WifiScanOutcome.PermissionRequired -> {
+                wifiDetectHint = "Location permission is needed once to list nearby Wi-Fi names."
+            }
+        }
+    }
+
+    val wifiPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        if (results[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
+            runWifiScan()
+        } else {
+            wifiDetectHint = "Precise location permission is needed once by Android to list Wi-Fi names, or type your SSID manually."
+        }
+    }
+
+    fun startWifiDetect() {
+        if (WifiScannerHelper.hasWifiDetectPermission(context)) {
+            runWifiScan()
+        } else {
+            wifiPermLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                )
+            )
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose { onStopScan() }
@@ -148,6 +208,156 @@ fun SetupScreen(
 
     activeHelp?.let { topic ->
         ContextualHelpSheet(topic = topic, onDismiss = { activeHelp = null })
+    }
+
+    pendingPlugSwitchAction?.let { proceed ->
+        AlertDialog(
+            onDismissRequest = { pendingPlugSwitchAction = null },
+            containerColor = colors.elevatedSurface,
+            titleContentColor = colors.primaryText,
+            textContentColor = colors.secondaryText,
+            title = { Text("Switch to a Different Plug?", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "You are switching from ${config.plugMac} to ${macInput.trim().uppercase()}. Clear stored history first so daily totals do not mix two plugs?",
+                        fontSize = 13.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val action = proceed
+                        pendingPlugSwitchAction = null
+                        action(true)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.glacierBlue,
+                        contentColor = colors.onAccentButton,
+                    ),
+                ) {
+                    Text("Clear Old & Connect", color = colors.onAccentButton, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { pendingPlugSwitchAction = null }) {
+                        Text("Cancel", color = colors.secondaryText)
+                    }
+                    TextButton(onClick = {
+                        val action = proceed
+                        pendingPlugSwitchAction = null
+                        action(false)
+                    }) {
+                        Text("Keep Logs", color = colors.glacierBlue)
+                    }
+                }
+            },
+        )
+    }
+
+    if (confirmForgetPlug) {
+        AlertDialog(
+            onDismissRequest = { confirmForgetPlug = false },
+            containerColor = colors.elevatedSurface,
+            titleContentColor = colors.primaryText,
+            textContentColor = colors.secondaryText,
+            title = { Text("Forget Plug & Clear Logs?", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    "Removes the saved BLE MAC, 16-character securityKey, and local SQLite logs on this phone.",
+                    fontSize = 13.sp,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmForgetPlug = false
+                        onForgetPlugAndHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.coralRose,
+                        contentColor = colors.primaryText,
+                    ),
+                ) {
+                    Text("Erase All", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmForgetPlug = false }) {
+                    Text("Cancel", color = colors.secondaryText)
+                }
+            },
+        )
+    }
+
+    wifiCandidates?.let { candidates ->
+        AlertDialog(
+            onDismissRequest = { wifiCandidates = null },
+            containerColor = colors.elevatedSurface,
+            titleContentColor = colors.primaryText,
+            textContentColor = colors.secondaryText,
+            title = { Text("Select 2.4 GHz Wi-Fi", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    candidates.take(8).forEach { cand ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.secondarySurface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (cand.isConnected) colors.glacierBlue.copy(alpha = 0.6f) else colors.hairlineBorder,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    wifiSsid = cand.ssid
+                                    wifiCandidates = null
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = cand.ssid,
+                                    color = colors.primaryText,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (cand.isConnected) FontWeight.SemiBold else FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = if (cand.isConnected) "Connected" else "${cand.rssi} dBm",
+                                    style = ObsidianStyles.TabularSmall,
+                                    color = if (cand.isConnected) colors.glacierBlue else colors.secondaryText,
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                            }
+                        }) {
+                            Text("Location Settings", fontSize = 12.sp, color = colors.mutedLabel)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { wifiCandidates = null }) {
+                    Text("Close", color = colors.secondaryText)
+                }
+            },
+        )
     }
 
     pendingCalibration?.let { confirm ->
@@ -202,7 +412,7 @@ fun SetupScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        onCalibrateKnownLoad(confirm.knownWatts)
+                        onCalibrateKnownLoad(confirm.knownWatts, confirm.newGain)
                         pendingCalibration = null
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -462,14 +672,43 @@ fun SetupScreen(
                     color = colors.secondaryText,
                 )
                 Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = wifiSsid,
-                    onValueChange = { wifiSsid = it },
-                    label = { Text("2.4 GHz Wi-Fi SSID") },
-                    singleLine = true,
-                    colors = obsidianFieldColors(),
+                Spacer(Modifier.height(10.dp))
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = wifiSsid,
+                        onValueChange = { wifiSsid = it },
+                        label = { Text("2.4 GHz Wi-Fi Name (SSID)") },
+                        singleLine = true,
+                        colors = obsidianFieldColors(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = { startWifiDetect() },
+                        border = BorderStroke(1.dp, colors.glacierBlue.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.height(52.dp),
+                    ) {
+                        Text("Detect", fontSize = 12.sp, color = colors.glacierBlue, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Text(
+                    text = "Control stays 100% Bluetooth: Wi-Fi is only sent once so the plug stops resetting BLE every 30s.",
+                    fontSize = 11.sp,
+                    color = colors.mutedLabel,
+                    modifier = Modifier.padding(top = 4.dp),
                 )
+                wifiDetectHint?.let { hint ->
+                    Text(
+                        text = hint,
+                        fontSize = 11.sp,
+                        color = colors.amber,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 @Suppress("DEPRECATION")
                 OutlinedTextField(
@@ -536,13 +775,30 @@ fun SetupScreen(
                 Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = {
-                        onProvisionNewKey(
-                            macInput,
-                            selectedName,
-                            wifiSsid,
-                            wifiPassword,
-                            generatedKey,
-                        )
+                        val isReplacing = config.isConfigured &&
+                            !config.plugMac.isNullOrBlank() &&
+                            !config.plugMac.equals(macInput.trim(), ignoreCase = true)
+                        if (isReplacing) {
+                            pendingPlugSwitchAction = { clearHistory ->
+                                onProvisionNewKey(
+                                    macInput,
+                                    selectedName,
+                                    wifiSsid,
+                                    wifiPassword,
+                                    generatedKey,
+                                    clearHistory,
+                                )
+                            }
+                        } else {
+                            onProvisionNewKey(
+                                macInput,
+                                selectedName,
+                                wifiSsid,
+                                wifiPassword,
+                                generatedKey,
+                                false,
+                            )
+                        }
                     },
                     enabled = !uiState.isWorking,
                     colors = ButtonDefaults.buttonColors(
@@ -622,7 +878,18 @@ fun SetupScreen(
 
                 Spacer(Modifier.height(12.dp))
                 Button(
-                    onClick = { onImportPlug(macInput, selectedName, importKey) },
+                    onClick = {
+                        val isReplacing = config.isConfigured &&
+                            !config.plugMac.isNullOrBlank() &&
+                            !config.plugMac.equals(macInput.trim(), ignoreCase = true)
+                        if (isReplacing) {
+                            pendingPlugSwitchAction = { clearHistory ->
+                                onImportPlug(macInput, selectedName, importKey, clearHistory)
+                            }
+                        } else {
+                            onImportPlug(macInput, selectedName, importKey, false)
+                        }
+                    },
                     enabled = !uiState.isWorking,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.glacierBlue,
@@ -1022,6 +1289,17 @@ fun SetupScreen(
                     DiagnosticRow("Advertised Name", config.plugName ?: "—")
                     DiagnosticRow("Key Storage", "DataStore 1.3.0 + Tink AEAD (Keystore)")
                     DiagnosticRow("Last BLE Trace", lastDiagnosticError ?: "None")
+                    if (config.isConfigured) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = { confirmForgetPlug = true },
+                            border = BorderStroke(1.dp, colors.coralRose.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Forget Saved Plug & Clear Logs", color = colors.coralRose, fontSize = 12.sp)
+                        }
+                    }
                 }
             }
         }

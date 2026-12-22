@@ -12,6 +12,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import com.qometer.domain.CalibrationConfig
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +26,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import java.nio.charset.StandardCharsets
 import java.time.LocalTime
@@ -105,6 +108,11 @@ class DirectBleTransport(
     @Volatile
     private var lastKnownStatusCode: String? = null
 
+    private val relayCommandMutex = Mutex()
+
+    @Volatile
+    private var currentConnectionEpoch: Long = 0L
+
     @Volatile
     private var relayCommandActive: Boolean = false
 
@@ -179,6 +187,7 @@ class DirectBleTransport(
                     closeGattInternal()
                     val inGrace = System.currentTimeMillis() < switchingUntilMs
                     if (!inGrace && monitorJob?.isActive == true) {
+                        currentConnectionEpoch++
                         recordDiagnostic(reason)
                         _connectionState.value = TransportConnectionState.Disconnected(reason)
                     }
@@ -503,6 +512,7 @@ class DirectBleTransport(
         monitorJob = transportScope.launch {
             var backoffMs = INITIAL_BACKOFF_MS
             var pollCount = 0
+            var awaitInitialSample = false
             while (isActive) {
                 if (relayCommandActive) {
                     delay(200L)
@@ -513,6 +523,7 @@ class DirectBleTransport(
                         if (System.currentTimeMillis() >= switchingUntilMs) {
                             _connectionState.value = TransportConnectionState.Connecting
                         }
+                        currentConnectionEpoch++
                         enqueueConnect(normalizedMac)
                         activeModel = runCatching { enqueueReadAscii(UUID_DD01).trim() }.getOrNull()
                         val initialStatus = runCatching { enqueueReadAscii(UUID_DD03).trimNulls() }.getOrNull()
@@ -546,11 +557,7 @@ class DirectBleTransport(
                         }
                         backoffMs = INITIAL_BACKOFF_MS
                         pollCount = 0
-                        _connectionState.value = TransportConnectionState.Connected(
-                            plugName = activeDeviceName,
-                            model = activeModel,
-                            statusCode = initialStatus,
-                        )
+                        awaitInitialSample = true
                     }
 
                     if (relayCommandActive) {
@@ -558,6 +565,7 @@ class DirectBleTransport(
                         continue
                     }
 
+                    val epoch = currentConnectionEpoch
                     val dd04 = enqueueReadAsciiWithRetry(UUID_DD04)
                     val dd02 = enqueueReadAsciiWithRetry(UUID_DD02).trim()
                     val dd03 = if (pollCount % STATUS_POLL_EVERY_N == 0 || lastKnownStatusCode == null) {
@@ -584,6 +592,10 @@ class DirectBleTransport(
                         nowMs = nowMs,
                     )
 
+                    if (awaitInitialSample && parsed == null && relayOn == null) {
+                        throw IllegalStateException("Initial plug telemetry unreadable")
+                    }
+
                     if (parsed != null) {
                         val effectiveRelay = relayOn ?: parsed.relayActiveTelemetry
                         val reading = LiveTelemetryReading(
@@ -596,22 +608,41 @@ class DirectBleTransport(
                             statusCode = dd03,
                             modelString = activeModel,
                             rawVoltageVolts = parsed.rawVoltageVolts,
+                            connectionEpoch = epoch,
                         )
                         _liveReading.value = reading
+                        awaitInitialSample = false
                         onSampleObserved(reading)
+                    } else if (awaitInitialSample && relayOn != null) {
+                        val fallbackReading = LiveTelemetryReading(
+                            timestampUtcMs = nowMs,
+                            relayOn = relayOn,
+                            rawWatts = 0.0,
+                            calibratedWatts = 0.0,
+                            voltageVolts = null,
+                            currentAmps = 0.0,
+                            statusCode = dd03,
+                            modelString = activeModel,
+                            rawVoltageVolts = 0.0,
+                            connectionEpoch = epoch,
+                        )
+                        _liveReading.value = fallbackReading
+                        awaitInitialSample = false
                     }
 
-                    if (System.currentTimeMillis() >= switchingUntilMs) {
+                    if (System.currentTimeMillis() >= switchingUntilMs && !awaitInitialSample) {
                         _connectionState.value = TransportConnectionState.Connected(
                             plugName = activeDeviceName,
                             model = activeModel,
                             statusCode = dd03,
+                            connectionEpoch = epoch,
                         )
                     }
 
                     delay(POLL_INTERVAL_MS)
                 } catch (t: Throwable) {
                     if (!isActive) break
+                    awaitInitialSample = false
                     val rawMsg = t.message ?: "BLE connection lost"
                     recordDiagnostic(rawMsg)
                     val inGrace = System.currentTimeMillis() < switchingUntilMs
@@ -620,6 +651,7 @@ class DirectBleTransport(
                         _connectionState.value = TransportConnectionState.Switching(switchingTargetRelay)
                         delay(GRACE_RECONNECT_RETRY_MS)
                     } else {
+                        currentConnectionEpoch++
                         val now = System.currentTimeMillis()
                         if (wasConnectedForGapTracking) {
                             wasConnectedForGapTracking = false
@@ -651,22 +683,25 @@ class DirectBleTransport(
         activeGapReason = null
         gapLoggedToEvents = false
         switchingUntilMs = 0L
+        currentConnectionEpoch++
+        voltageFilter.reset()
         enqueueClose()
+        _liveReading.value = null
         _connectionState.value = TransportConnectionState.Idle
     }
 
-    override suspend fun setRelay(on: Boolean): Result<Boolean> {
+    override suspend fun setRelay(on: Boolean): RelayCommandResult = relayCommandMutex.withLock {
         val key = targetKey
-            ?: return Result.failure(IllegalStateException("Plug securityKey not configured"))
+            ?: return@withLock RelayCommandResult.Failed("Plug securityKey not configured.")
         val mac = targetMac
-            ?: return Result.failure(IllegalStateException("Plug MAC not configured"))
+            ?: return@withLock RelayCommandResult.Failed("Plug MAC not configured.")
 
         relayCommandActive = true
         switchingTargetRelay = on
         switchingUntilMs = System.currentTimeMillis() + SWITCH_GRACE_WINDOW_MS
         _connectionState.value = TransportConnectionState.Switching(on)
 
-        return try {
+        return@withLock try {
             val frame = PlugCrypto.buildRelayFrame(on, key)
             runCatching {
                 enqueueWrite(UUID_DD02, frame)
@@ -678,6 +713,7 @@ class DirectBleTransport(
             delay(900L)
             val dd02 = try {
                 if (activeGatt == null) {
+                    currentConnectionEpoch++
                     enqueueConnect(mac)
                 }
                 enqueueReadAscii(UUID_DD02).trim()
@@ -685,20 +721,100 @@ class DirectBleTransport(
                 recordDiagnostic("dd02 confirm retry: ${readErr.message}")
                 enqueueClose()
                 delay(1_200L)
+                currentConnectionEpoch++
                 enqueueConnect(mac)
                 enqueueReadAscii(UUID_DD02).trim()
             }
-            val confirmedOn = dd02 == "1"
+
+            val confirmedOn = when (dd02) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            }
             switchingUntilMs = 0L
-            onGapEvent(
-                if (confirmedOn) "RELAY_ON" else "RELAY_OFF",
-                "Confirmed dd02=$dd02",
-                System.currentTimeMillis(),
-            )
-            Result.success(confirmedOn)
+
+            if (confirmedOn == null) {
+                recordDiagnostic("Unexpected dd02 confirmation='$dd02'")
+                RelayCommandResult.Failed(
+                    message = "Unexpected relay state response '$dd02'",
+                    observedRelayOn = null,
+                )
+            } else {
+                val epoch = currentConnectionEpoch
+                val nowMs = System.currentTimeMillis()
+                val rawDd04 = runCatching { enqueueReadAsciiWithRetry(UUID_DD04) }.getOrNull()
+                val parsed = rawDd04?.let {
+                    TelemetryParser.parseDd04(
+                        rawString = it,
+                        voltageFilter = voltageFilter,
+                        calibration = calibrationProvider(),
+                        relayKnownOn = confirmedOn,
+                        nowMs = nowMs,
+                    )
+                }
+                if (parsed != null) {
+                    val refreshed = LiveTelemetryReading(
+                        timestampUtcMs = nowMs,
+                        relayOn = confirmedOn,
+                        rawWatts = parsed.rawWatts,
+                        calibratedWatts = parsed.calibratedWatts,
+                        voltageVolts = parsed.voltageVolts,
+                        currentAmps = parsed.currentAmps,
+                        statusCode = lastKnownStatusCode,
+                        modelString = activeModel,
+                        rawVoltageVolts = parsed.rawVoltageVolts,
+                        connectionEpoch = epoch,
+                    )
+                    _liveReading.value = refreshed
+                } else {
+                    val prev = _liveReading.value
+                    _liveReading.value = LiveTelemetryReading(
+                        timestampUtcMs = nowMs,
+                        relayOn = confirmedOn,
+                        rawWatts = if (confirmedOn) (prev?.rawWatts ?: 0.0) else 0.0,
+                        calibratedWatts = if (confirmedOn) (prev?.calibratedWatts ?: 0.0) else 0.0,
+                        voltageVolts = prev?.voltageVolts,
+                        currentAmps = if (confirmedOn) (prev?.currentAmps ?: 0.0) else 0.0,
+                        statusCode = lastKnownStatusCode,
+                        modelString = activeModel,
+                        rawVoltageVolts = prev?.rawVoltageVolts ?: 0.0,
+                        connectionEpoch = epoch,
+                    )
+                }
+
+                if (activeGatt != null) {
+                    _connectionState.value = TransportConnectionState.Connected(
+                        plugName = activeDeviceName,
+                        model = activeModel,
+                        statusCode = lastKnownStatusCode,
+                        connectionEpoch = epoch,
+                    )
+                }
+                onGapEvent(
+                    if (confirmedOn) "RELAY_ON" else "RELAY_OFF",
+                    "Confirmed dd02=$dd02 (requested=${if (on) "1" else "0"})",
+                    nowMs,
+                )
+                if (confirmedOn == on) {
+                    RelayCommandResult.Confirmed(confirmedOn)
+                } else {
+                    recordDiagnostic("Relay mismatch: requested=$on, observed=$confirmedOn")
+                    RelayCommandResult.StateMismatch(requestedOn = on, observedRelayOn = confirmedOn)
+                }
+            }
         } catch (t: Throwable) {
             recordDiagnostic("setRelay failed: ${t.message}")
-            Result.failure(t)
+            switchingUntilMs = 0L
+            if (activeGatt == null) {
+                currentConnectionEpoch++
+                _connectionState.value = TransportConnectionState.Disconnected(t.message)
+            }
+            RelayCommandResult.Failed(
+                message = t.message ?: "Relay command failed",
+                timedOut = t is kotlinx.coroutines.TimeoutCancellationException,
+                observedRelayOn = null,
+                cause = t,
+            )
         } finally {
             relayCommandActive = false
         }

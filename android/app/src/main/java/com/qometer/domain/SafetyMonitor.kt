@@ -8,18 +8,22 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.qometer.MainActivity
 import com.qometer.ble.LiveTelemetryReading
 import com.qometer.ble.PlugTransport
+import com.qometer.ble.RelayCommandResult
 import com.qometer.ble.TransportConnectionState
 import com.qometer.data.SecurePlugState
 import com.qometer.data.SecurePlugStore
 import com.qometer.data.TelemetryRepository
+import com.qometer.data.db.DailyStatEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,20 +35,51 @@ data class SafetyRuntimeState(
     val idleCountdownSecondsRemaining: Long? = null,
     val overloadDurationSeconds: Int = 0,
     val lastTripMessage: String? = null,
+    val lastShutoffFailed: Boolean = false,
 )
 
+interface SafetyStateSource {
+    val state: Flow<SecurePlugState>
+    suspend fun clearCountdownEnd()
+}
+
+interface SafetyTelemetrySource {
+    fun observeTodayStat(): Flow<DailyStatEntity?>
+    suspend fun recordEvent(type: String, details: String, timestampMs: Long)
+}
+
+fun interface SafetyAlertNotifier {
+    fun notifyAlert(title: String, body: String)
+}
+
 /**
- * Pure reactive safety evaluator layered on top of [PlugTransport] & [TelemetryRepository]
- * without altering `DirectBleTransport` internals.
+ * Reactive safety evaluator & confirmed-shutoff coordinator layered over [PlugTransport].
+ * Continuity counters use monotonic elapsed time and reset cleanly across disconnects
+ * or telemetry gaps; automatic shutoffs require physical `dd02 == "0"` confirmation.
  */
 class SafetyMonitor(
-    context: Context,
     private val appScope: CoroutineScope,
     private val transport: PlugTransport,
-    private val store: SecurePlugStore,
-    private val repository: TelemetryRepository,
+    private val stateSource: SafetyStateSource,
+    private val telemetrySource: SafetyTelemetrySource,
+    private val alertNotifier: SafetyAlertNotifier,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val elapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val todayKeyProvider: () -> String = { TelemetryRepository.todayKey() },
 ) {
-    private val appContext = context.applicationContext
+    constructor(
+        context: Context,
+        appScope: CoroutineScope,
+        transport: PlugTransport,
+        store: SecurePlugStore,
+        repository: TelemetryRepository,
+    ) : this(
+        appScope = appScope,
+        transport = transport,
+        stateSource = AndroidSafetyStateSource(store),
+        telemetrySource = AndroidSafetyTelemetrySource(repository),
+        alertNotifier = AndroidSafetyAlertNotifier(context.applicationContext),
+    )
 
     private val _runtimeState = MutableStateFlow(SafetyRuntimeState())
     val runtimeState: StateFlow<SafetyRuntimeState> = _runtimeState.asStateFlow()
@@ -58,21 +93,32 @@ class SafetyMonitor(
     @Volatile
     private var todayCostInr: Double = 0.0
 
-    private var overloadStartMs: Long? = null
+    private var overloadStartElapsedMs: Long? = null
     private var idleArmed: Boolean = false
-    private var idleLowSinceMs: Long? = null
+    private var idleLowSinceElapsedMs: Long? = null
+    private var lastSampleElapsedMs: Long? = null
+    private var lastObservedEpoch: Long? = null
+
     private var lastCapTripDayKey: String? = null
-    private var lastTripSentAtMs: Long = 0L
+    private var lastShutoffAttemptElapsedMs: Long? = null
+    private var lastNotifyAlertElapsedMs: Long? = null
+
+    private var armedTimerEndMs: Long? = null
     private var pendingTimerShutoffExpiresAtMs: Long? = null
 
     fun start() {
         appScope.launch(Dispatchers.Default) {
-            store.state.collect { latestState = it }
+            stateSource.state.collect { latestState = it }
         }
         appScope.launch(Dispatchers.Default) {
-            repository.observeTodayStat().collect { day ->
+            telemetrySource.observeTodayStat().collect { day ->
                 todayKwh = (day?.totalWh ?: 0.0) / 1000.0
                 todayCostInr = day?.costInr ?: 0.0
+            }
+        }
+        appScope.launch(Dispatchers.Default) {
+            transport.connectionState.collect { conn ->
+                onConnectionStateChanged(conn)
             }
         }
         appScope.launch(Dispatchers.Default) {
@@ -91,83 +137,140 @@ class SafetyMonitor(
     }
 
     fun clearLastTrip() {
-        _runtimeState.value = _runtimeState.value.copy(lastTripMessage = null)
+        _runtimeState.value = _runtimeState.value.copy(
+            lastTripMessage = null,
+            lastShutoffFailed = false,
+        )
     }
 
-    private suspend fun evaluateTimerTick() {
-        val now = System.currentTimeMillis()
+    internal fun updateConfigForTest(state: SecurePlugState) {
+        latestState = state
+    }
+
+    internal fun updateTodayUsageForTest(kwh: Double, costInr: Double) {
+        todayKwh = kwh
+        todayCostInr = costInr
+    }
+
+    internal fun onConnectionStateChanged(conn: TransportConnectionState) {
+        if (conn !is TransportConnectionState.Connected &&
+            conn !is TransportConnectionState.Switching
+        ) {
+            resetTransientCounters()
+        }
+    }
+
+    internal suspend fun evaluateTimerTick() {
+        val now = clockMs()
         val safety = latestState.safety
         val endMs = safety.countdownEndUtcMs
-        if (endMs != null && now >= endMs) {
-            store.updateSafety(safety.copy(countdownEndUtcMs = null))
-            pendingTimerShutoffExpiresAtMs = now + 120_000L
+        if (endMs != null && now >= endMs && armedTimerEndMs != endMs) {
+            armedTimerEndMs = endMs
+            pendingTimerShutoffExpiresAtMs = now + TIMER_GRACE_WINDOW_MS
+        } else if (endMs == null && armedTimerEndMs != null && pendingTimerShutoffExpiresAtMs == null) {
+            armedTimerEndMs = null
         }
 
         val pendingExpiry = pendingTimerShutoffExpiresAtMs ?: return
         if (now > pendingExpiry) {
             pendingTimerShutoffExpiresAtMs = null
+            armedTimerEndMs = null
+            stateSource.clearCountdownEnd()
+            telemetrySource.recordEvent(
+                "TIMER_MISSED",
+                "Countdown ended while plug remained disconnected.",
+                now,
+            )
             return
         }
+
         if (transport.connectionState.value is TransportConnectionState.Connected) {
-            pendingTimerShutoffExpiresAtMs = null
-            triggerShutoff(
+            val confirmedOff = triggerShutoff(
                 eventType = "TIMER_OFF",
                 title = "Countdown Timer Completed",
-                message = "Plug automatically switched OFF at scheduled timer end.",
+                message = "Plug switched OFF at scheduled timer end.",
             )
+            if (confirmedOff) {
+                pendingTimerShutoffExpiresAtMs = null
+                armedTimerEndMs = null
+                stateSource.clearCountdownEnd()
+            }
         }
     }
 
-    private suspend fun evaluateReading(reading: LiveTelemetryReading) {
+    internal suspend fun evaluateReading(reading: LiveTelemetryReading) {
         val conn = transport.connectionState.value
         if (conn !is TransportConnectionState.Connected) {
             resetTransientCounters()
             return
         }
-        val safety = latestState.safety
-        val now = System.currentTimeMillis()
+        if (reading.connectionEpoch != conn.connectionEpoch) {
+            resetTransientCounters()
+            return
+        }
+
+        val nowWall = clockMs()
+        val sampleAgeMs = nowWall - reading.timestampUtcMs
+        if (sampleAgeMs > STALE_READING_MAX_AGE_MS || sampleAgeMs < -STALE_READING_MAX_AGE_MS) {
+            resetTransientCounters()
+            return
+        }
+
+        val nowElapsed = elapsedMs()
+        val prevElapsed = lastSampleElapsedMs
+        val prevEpoch = lastObservedEpoch
+        if (prevEpoch != null && prevEpoch != conn.connectionEpoch) {
+            resetTransientCounters()
+        } else if (prevElapsed != null && (nowElapsed - prevElapsed > MAX_CONTINUITY_GAP_MS || nowElapsed < prevElapsed)) {
+            // Do not carry elapsed idle/overload credit across BLE gaps or stalls.
+            resetTransientCounters()
+        }
+        lastSampleElapsedMs = nowElapsed
+        lastObservedEpoch = conn.connectionEpoch
 
         if (!reading.relayOn) {
             resetTransientCounters()
             return
         }
 
-        // 1. Overload protection with grace window (ignores short motor/SMPS startup spikes)
+        val safety = latestState.safety
+
+        // 1. Overload protection with grace window
         if (safety.overloadEnabled && reading.calibratedWatts > safety.overloadLimitWatts) {
-            val start = overloadStartMs ?: now.also { overloadStartMs = it }
-            val elapsedSec = ((now - start) / 1000L).toInt()
-            if (now - start >= safety.overloadGraceSeconds * 1000L) {
-                overloadStartMs = null
-                triggerShutoff(
+            val start = overloadStartElapsedMs ?: nowElapsed.also { overloadStartElapsedMs = it }
+            val elapsedSec = ((nowElapsed - start) / 1000L).toInt().coerceAtLeast(0)
+            if (nowElapsed - start >= safety.overloadGraceSeconds * 1000L) {
+                val confirmedOff = triggerShutoff(
                     eventType = "OVERLOAD_TRIP",
                     title = "Overload Auto-Shutoff",
                     message = "Cut OFF at ${reading.calibratedWatts.toInt()} W (limit ${safety.overloadLimitWatts.toInt()} W).",
                 )
+                if (confirmedOff) {
+                    overloadStartElapsedMs = null
+                }
                 return
             }
             _runtimeState.value = _runtimeState.value.copy(overloadDurationSeconds = elapsedSec)
         } else {
-            overloadStartMs = null
+            overloadStartElapsedMs = null
             if (_runtimeState.value.overloadDurationSeconds != 0) {
                 _runtimeState.value = _runtimeState.value.copy(overloadDurationSeconds = 0)
             }
         }
 
-        // 2. Idle / full-charge cutoff with arming threshold
+        // 2. Idle / full-charge cutoff (enforce below < arm threshold)
         var idleRemainingSec: Long? = null
-        if (safety.idleCutoffEnabled) {
+        if (safety.idleCutoffEnabled && safety.idleBelowWatts < safety.idleArmAboveWatts) {
             if (!idleArmed && reading.calibratedWatts > safety.idleArmAboveWatts) {
                 idleArmed = true
             }
             if (idleArmed) {
                 if (reading.calibratedWatts < safety.idleBelowWatts) {
-                    val lowStart = idleLowSinceMs ?: now.also { idleLowSinceMs = it }
+                    val lowStart = idleLowSinceElapsedMs ?: nowElapsed.also { idleLowSinceElapsedMs = it }
                     val targetMs = safety.idleDurationMinutes * 60_000L
-                    val elapsed = now - lowStart
+                    val elapsed = nowElapsed - lowStart
                     if (elapsed >= targetMs) {
-                        idleArmed = false
-                        idleLowSinceMs = null
-                        if (safety.idleNotifyOnly) {
+                        val completed = if (safety.idleNotifyOnly) {
                             notifyOnlyAlert(
                                 eventType = "CYCLE_DONE",
                                 title = "Cycle Completed",
@@ -180,36 +283,42 @@ class SafetyMonitor(
                                 message = "Switched OFF after ${safety.idleDurationMinutes}m below ${safety.idleBelowWatts.toInt()} W.",
                             )
                         }
+                        if (completed) {
+                            idleArmed = false
+                            idleLowSinceElapsedMs = null
+                        }
                         return
                     } else {
                         idleRemainingSec = ((targetMs - elapsed) / 1000L).coerceAtLeast(0L)
                     }
                 } else {
-                    idleLowSinceMs = null
+                    idleLowSinceElapsedMs = null
                 }
             }
         } else {
             idleArmed = false
-            idleLowSinceMs = null
+            idleLowSinceElapsedMs = null
         }
 
-        // 3. Daily kWh / ₹ cap
-        val todayKey = TelemetryRepository.todayKey()
+        // 3. Daily kWh / INR cap
+        val todayKey = todayKeyProvider()
         if (lastCapTripDayKey != todayKey) {
             val kwhExceeded = safety.dailyKwhCap?.let { todayKwh >= it } == true
             val inrExceeded = safety.dailyInrCap?.let { todayCostInr >= it } == true
             if (kwhExceeded || inrExceeded) {
-                lastCapTripDayKey = todayKey
                 val reason = if (kwhExceeded) {
                     "Daily kWh cap (${safety.dailyKwhCap} kWh) reached."
                 } else {
-                    "Daily ₹ cap (₹${safety.dailyInrCap}) reached."
+                    "Daily INR cap (Rs ${safety.dailyInrCap}) reached."
                 }
-                triggerShutoff(
+                val confirmedOff = triggerShutoff(
                     eventType = "CAP_TRIP",
                     title = "Daily Usage Cap Reached",
                     message = reason,
                 )
+                if (confirmedOff) {
+                    lastCapTripDayKey = todayKey
+                }
                 return
             }
         }
@@ -221,9 +330,10 @@ class SafetyMonitor(
     }
 
     private fun resetTransientCounters() {
-        overloadStartMs = null
+        overloadStartElapsedMs = null
         idleArmed = false
-        idleLowSinceMs = null
+        idleLowSinceElapsedMs = null
+        lastSampleElapsedMs = null
         _runtimeState.value = _runtimeState.value.copy(
             idleArmed = false,
             idleCountdownSecondsRemaining = null,
@@ -231,34 +341,133 @@ class SafetyMonitor(
         )
     }
 
-    private suspend fun triggerShutoff(eventType: String, title: String, message: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastTripSentAtMs < 5_000L) return
-        lastTripSentAtMs = now
-        transport.setRelay(false)
-        repository.recordEvent(eventType, message)
+    private suspend fun triggerShutoff(
+        eventType: String,
+        title: String,
+        message: String,
+    ): Boolean {
+        val nowElapsed = elapsedMs()
+        val prevAttempt = lastShutoffAttemptElapsedMs
+        if (prevAttempt != null && nowElapsed - prevAttempt < SHUTOFF_THROTTLE_MS) {
+            return false
+        }
+        lastShutoffAttemptElapsedMs = nowElapsed
+
+        var result = transport.setRelay(false)
+        if (result !is RelayCommandResult.Confirmed || result.relayOn) {
+            delay(RETRY_SHUTOFF_DELAY_MS)
+            result = transport.setRelay(false)
+        }
+
+        val wallNow = clockMs()
+        return when (result) {
+            is RelayCommandResult.Confirmed -> if (!result.relayOn) {
+                telemetrySource.recordEvent(eventType, message, wallNow)
+                _runtimeState.value = _runtimeState.value.copy(
+                    lastTripMessage = "$title: $message",
+                    lastShutoffFailed = false,
+                    idleArmed = false,
+                    idleCountdownSecondsRemaining = null,
+                    overloadDurationSeconds = 0,
+                )
+                alertNotifier.notifyAlert(title, message)
+                true
+            } else {
+                val failMsg = "CRITICAL: $title requested OFF, but physical relay remained ON."
+                telemetrySource.recordEvent("SHUTOFF_FAILED", "$eventType: $failMsg", wallNow)
+                _runtimeState.value = _runtimeState.value.copy(
+                    lastTripMessage = failMsg,
+                    lastShutoffFailed = true,
+                )
+                alertNotifier.notifyAlert("Shutoff FAILED (Plug Still ON)", failMsg)
+                false
+            }
+
+            is RelayCommandResult.StateMismatch -> {
+                val observedLabel = when (result.observedRelayOn) {
+                    true -> "ON"
+                    false -> "OFF"
+                    null -> "unknown"
+                }
+                val failMsg = "CRITICAL: $title relay mismatch (observed $observedLabel)."
+                telemetrySource.recordEvent("SHUTOFF_FAILED", "$eventType: $failMsg", wallNow)
+                _runtimeState.value = _runtimeState.value.copy(
+                    lastTripMessage = failMsg,
+                    lastShutoffFailed = true,
+                )
+                alertNotifier.notifyAlert("Shutoff FAILED", failMsg)
+                false
+            }
+
+            is RelayCommandResult.Failed -> {
+                val failMsg = "ALERT: $title command failed (${result.message}). Physical relay state unknown."
+                telemetrySource.recordEvent("SHUTOFF_FAILED", "$eventType: $failMsg", wallNow)
+                _runtimeState.value = _runtimeState.value.copy(
+                    lastTripMessage = failMsg,
+                    lastShutoffFailed = true,
+                )
+                alertNotifier.notifyAlert("Shutoff Command Failed", failMsg)
+                false
+            }
+        }
+    }
+
+    private suspend fun notifyOnlyAlert(
+        eventType: String,
+        title: String,
+        message: String,
+    ): Boolean {
+        val nowElapsed = elapsedMs()
+        val prevAlert = lastNotifyAlertElapsedMs
+        if (prevAlert != null && nowElapsed - prevAlert < NOTIFY_THROTTLE_MS) {
+            return false
+        }
+        lastNotifyAlertElapsedMs = nowElapsed
+        telemetrySource.recordEvent(eventType, message, clockMs())
         _runtimeState.value = _runtimeState.value.copy(
             lastTripMessage = "$title: $message",
+            lastShutoffFailed = false,
             idleArmed = false,
             idleCountdownSecondsRemaining = null,
         )
-        postAlertNotification(title, message)
+        alertNotifier.notifyAlert(title, message)
+        return true
     }
 
-    private suspend fun notifyOnlyAlert(eventType: String, title: String, message: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastTripSentAtMs < 5_000L) return
-        lastTripSentAtMs = now
-        repository.recordEvent(eventType, message)
-        _runtimeState.value = _runtimeState.value.copy(
-            lastTripMessage = "$title: $message",
-            idleArmed = false,
-            idleCountdownSecondsRemaining = null,
-        )
-        postAlertNotification(title, message)
+    companion object {
+        const val SHUTOFF_THROTTLE_MS = 5_000L
+        const val NOTIFY_THROTTLE_MS = 5_000L
+        const val RETRY_SHUTOFF_DELAY_MS = 600L
+        const val STALE_READING_MAX_AGE_MS = 10_000L
+        const val MAX_CONTINUITY_GAP_MS = 4_500L
+        const val TIMER_GRACE_WINDOW_MS = 120_000L
     }
+}
 
-    private fun postAlertNotification(title: String, body: String) {
+private class AndroidSafetyStateSource(
+    private val store: SecurePlugStore,
+) : SafetyStateSource {
+    override val state: Flow<SecurePlugState> = store.state
+
+    override suspend fun clearCountdownEnd() {
+        store.updateSafety { it.copy(countdownEndUtcMs = null) }
+    }
+}
+
+private class AndroidSafetyTelemetrySource(
+    private val repository: TelemetryRepository,
+) : SafetyTelemetrySource {
+    override fun observeTodayStat(): Flow<DailyStatEntity?> = repository.observeTodayStat()
+
+    override suspend fun recordEvent(type: String, details: String, timestampMs: Long) {
+        repository.recordEvent(type, details, timestampMs)
+    }
+}
+
+private class AndroidSafetyAlertNotifier(
+    private val appContext: Context,
+) : SafetyAlertNotifier {
+    override fun notifyAlert(title: String, body: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -289,11 +498,11 @@ class SafetyMonitor(
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(openIntent)
             .build()
-        mgr.notify(ALERT_NOTIFICATION_ID, notification)
+        runCatching { mgr.notify(ALERT_NOTIFICATION_ID, notification) }
     }
 
-    companion object {
-        private const val ALERT_CHANNEL_ID = "qometer_safety_alerts"
-        private const val ALERT_NOTIFICATION_ID = 2001
+    private companion object {
+        const val ALERT_CHANNEL_ID = "qometer_safety_alerts"
+        const val ALERT_NOTIFICATION_ID = 2001
     }
 }

@@ -196,6 +196,21 @@ object TariffCalculator {
         return baseCost * dutyFactor
     }
 
+    /**
+     * Authoritative marginal cost (including electricity duty) for [periodKwh]
+     * occurring after [priorCyclePlugKwh] in the same billing cycle.
+     */
+    fun periodEnergyCostInr(
+        priorCyclePlugKwh: Double,
+        periodKwh: Double,
+        config: TariffConfig,
+    ): Double {
+        if (periodKwh <= 0.0) return 0.0
+        val prior = max(0.0, priorCyclePlugKwh)
+        return (energyCostInr(prior + periodKwh, config) - energyCostInr(prior, config))
+            .coerceAtLeast(0.0)
+    }
+
     /** Current marginal ₹/kWh (including duty) at the user's current cycle usage. */
     fun currentMarginalRateInr(cyclePlugKwh: Double, config: TariffConfig): Double {
         val dutyFactor = 1.0 + max(0.0, config.electricityDutyPercent) / 100.0

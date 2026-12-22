@@ -13,13 +13,16 @@ interface PowerSampleDao {
     suspend fun insertAll(samples: List<PowerSampleEntity>)
 
     @Query("SELECT * FROM power_samples ORDER BY timestampUtcMs DESC LIMIT :limit")
-    fun observeRecent(limit: Int): Flow<List<PowerSampleEntity>>
+    suspend fun getRecentOnce(limit: Int): List<PowerSampleEntity>
 
-    @Query("SELECT * FROM power_samples ORDER BY timestampUtcMs ASC")
-    suspend fun getAllOrdered(): List<PowerSampleEntity>
+    @Query("SELECT * FROM power_samples WHERE id > :afterId ORDER BY id ASC LIMIT :limit")
+    suspend fun getPageAfter(afterId: Long, limit: Int): List<PowerSampleEntity>
 
     @Query("DELETE FROM power_samples WHERE timestampUtcMs < :olderThanUtcMs")
     suspend fun pruneOlderThan(olderThanUtcMs: Long)
+
+    @Query("DELETE FROM power_samples")
+    suspend fun deleteAllSamples()
 }
 
 @Dao
@@ -56,6 +59,12 @@ interface StatsDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertHour(stat: HourlyStatEntity)
+
+    @Query("DELETE FROM daily_stats")
+    suspend fun deleteAllDays()
+
+    @Query("DELETE FROM hourly_stats")
+    suspend fun deleteAllHours()
 }
 
 @Dao
@@ -65,6 +74,9 @@ interface PlugEventDao {
 
     @Query("SELECT * FROM plug_events ORDER BY timestampUtcMs DESC LIMIT :limit")
     fun observeRecentEvents(limit: Int): Flow<List<PlugEventEntity>>
+
+    @Query("DELETE FROM plug_events")
+    suspend fun deleteAllEvents()
 }
 
 @Dao
@@ -86,5 +98,17 @@ interface TelemetryTransactionDao {
         if (updatedDay != null) {
             statsDao.upsertDay(updatedDay)
         }
+    }
+
+    @Transaction
+    suspend fun clearAllHistory(
+        sampleDao: PowerSampleDao,
+        statsDao: StatsDao,
+        eventDao: PlugEventDao,
+    ) {
+        sampleDao.deleteAllSamples()
+        statsDao.deleteAllHours()
+        statsDao.deleteAllDays()
+        eventDao.deleteAllEvents()
     }
 }

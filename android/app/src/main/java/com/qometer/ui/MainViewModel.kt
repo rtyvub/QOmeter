@@ -9,7 +9,11 @@ import com.qometer.ble.DiscoveredPlug
 import com.qometer.ble.LiveTelemetryReading
 import com.qometer.ble.PlugCrypto
 import com.qometer.ble.ProvisionResult
+import com.qometer.ble.RelayCommandResult
 import com.qometer.ble.TransportConnectionState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import com.qometer.data.SecurePlugState
 import com.qometer.data.TelemetryRepository
 import com.qometer.data.db.DailyStatEntity
@@ -50,10 +54,10 @@ enum class MainTab(val label: String) {
     SETUP("Setup"),
 }
 
-enum class LiveWindow(val label: String, val maxSamples: Int) {
-    M2("2m", 80),
-    M10("10m", 400),
-    M30("30m", 1200),
+enum class LiveWindow(val label: String, val maxSamples: Int, val durationMs: Long) {
+    M2("2m", 80, 120_000L),
+    M10("10m", 400, 600_000L),
+    M30("30m", 1200, 1_800_000L),
 }
 
 enum class HistoryRange(val label: String) {
@@ -109,6 +113,7 @@ data class HistoryUiState(
     val streakDays: Int = 0,
     val todayMinVoltage: Double? = null,
     val todayMaxVoltage: Double? = null,
+    val todayCostInr: Double = 0.0,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -141,28 +146,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = SecurePlugState(),
     )
 
+    private val _bleReadyAndActive = MutableStateFlow(false)
+    val isMonitorServiceRunning: StateFlow<Boolean> = PlugMonitorService.isRunning
+
     val safetyRuntimeState: StateFlow<SafetyRuntimeState> = safetyMonitor.runtimeState
     val lastDiagnosticError: StateFlow<String?> = transport.lastDiagnosticError
 
-    private var seededFromDb = false
+    private var hasResolvedInitialTab = false
+    private var lastActionErrorAtMs: Long = 0L
 
     init {
         viewModelScope.launch {
-            store.state.collect { state ->
-                if (state.isConfigured && !seededFromDb) {
-                    seededFromDb = true
-                    _selectedTab.value = MainTab.LIVE
+            val initial = store.state.first()
+            if (!hasResolvedInitialTab) {
+                hasResolvedInitialTab = true
+                _selectedTab.value = if (initial.isConfigured) MainTab.LIVE else MainTab.SETUP
+            }
+        }
+
+        // Reactive monitoring coordinator: restores BLE polling + background service once DataStore loads.
+        viewModelScope.launch {
+            combine(
+                _bleReadyAndActive,
+                store.state.map { cfg ->
+                    Triple(cfg.plugMac, cfg.securityKey, cfg.safety.backgroundMonitoringEnabled)
+                }.distinctUntilChanged(),
+            ) { active, creds ->
+                active to creds
+            }.collect { (active, creds) ->
+                val (mac, key, bgEnabled) = creds
+                if (active && !mac.isNullOrBlank() && !key.isNullOrBlank()) {
+                    repo.refreshTodayKeyIfNeeded()
+                    transport.startMonitoring(mac, key)
+                    if (bgEnabled) {
+                        PlugMonitorService.start(app)
+                    }
                 }
             }
         }
 
-        // Seed rolling chart from persisted Room samples once, then stream live samples smoothly.
+        // One-shot seed of rolling chart from Room so samples table is not continuously queried.
         viewModelScope.launch {
-            repo.observeRecentSamples(1200).collect { dbSamples ->
-                if (_liveSeries.value.isEmpty() && dbSamples.isNotEmpty()) {
-                    _liveSeries.value = dbSamples.asReversed().map {
-                        LiveSamplePoint(it.timestampUtcMs, it.calibratedWatts)
-                    }
+            val dbSamples = withContext(Dispatchers.IO) { repo.getRecentSamplesOnce(1200) }
+            if (_liveSeries.value.isEmpty() && dbSamples.isNotEmpty()) {
+                _liveSeries.value = dbSamples.asReversed().map {
+                    LiveSamplePoint(it.timestampUtcMs, it.calibratedWatts)
                 }
             }
         }
@@ -170,20 +198,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             transport.liveReading.collect { reading ->
                 if (reading != null) {
-                    _liveSeries.value = (
-                        _liveSeries.value + LiveSamplePoint(reading.timestampUtcMs, reading.calibratedWatts)
-                    ).takeLast(1200)
-                    if (_actionError.value != null) {
+                    val lastTs = _liveSeries.value.lastOrNull()?.timestampUtcMs
+                    if (lastTs == null || reading.timestampUtcMs > lastTs) {
+                        _liveSeries.value = (
+                            _liveSeries.value + LiveSamplePoint(reading.timestampUtcMs, reading.calibratedWatts)
+                        ).takeLast(1200)
+                    }
+                    if (_actionError.value != null && reading.timestampUtcMs > lastActionErrorAtMs) {
                         _actionError.value = null
                     }
-                }
-            }
-        }
-
-        viewModelScope.launch {
-            transport.connectionState.collect { conn ->
-                if (conn is TransportConnectionState.Connected && _actionError.value != null) {
-                    _actionError.value = null
                 }
             }
         }
@@ -209,16 +232,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
 
-        val cycleStartKey = com.qometer.data.TelemetryRepository.cycleStartDayKey(tariff.billingCycleResetDay)
+        val cycleStartKey = TelemetryRepository.cycleStartDayKey(tariff.billingCycleResetDay)
+        val todayKey = TelemetryRepository.todayKey()
         val cycleDays = monthDays.filter { it.dayKey >= cycleStartKey }
-        val cycleKwh = cycleDays.sumOf { it.totalWh } / 1000.0
+        val priorCycleKwh = cycleDays.filter { it.dayKey < todayKey }.sumOf { it.totalWh } / 1000.0
+        val todayKwh = (today?.totalWh ?: 0.0) / 1000.0
+        val cycleKwh = priorCycleKwh + todayKwh
         val cycleMonitoredSec = cycleDays.sumOf { it.monitoredSeconds }
 
         val cycleEnergyCost = TariffCalculator.energyCostInr(cycleKwh, tariff)
         val cycleTotalCost = cycleEnergyCost + TariffCalculator.monthlyFixedChargeInr(tariff)
-
-        val todayKwh = (today?.totalWh ?: 0.0) / 1000.0
-        val todayCost = today?.costInr ?: TariffCalculator.energyCostInr(todayKwh, tariff)
+        val todayCost = TariffCalculator.periodEnergyCostInr(priorCycleKwh, todayKwh, tariff)
 
         val liveRate = TariffCalculator.liveInrPerHour(watts, cycleKwh, tariff)
         val marginal = TariffCalculator.currentMarginalRateInr(cycleKwh, tariff)
@@ -254,14 +278,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.combine(_liveWindow) { state, window ->
         state.copy(liveWindow = window)
     }.combine(_liveSeries) { state, series ->
-        state.copy(recentSamples = series.takeLast(state.liveWindow.maxSamples))
+        val cutoff = (series.lastOrNull()?.timestampUtcMs ?: System.currentTimeMillis()) - state.liveWindow.durationMs
+        state.copy(
+            recentSamples = series.filter { it.timestampUtcMs >= cutoff }.takeLast(state.liveWindow.maxSamples)
+        )
     }.combine(_actionError) { state, err ->
         state.copy(actionError = err)
     }.combine(repo.liveActiveSession) { state, active ->
         state.copy(activeSession = active ?: state.plugConfig.activeSession)
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000L),
         initialValue = LiveUiState(),
     )
 
@@ -273,7 +300,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.state,
     ) { range, hours, week, month, cfg ->
         val cycleStartKey = TelemetryRepository.cycleStartDayKey(cfg.tariff.billingCycleResetDay)
-        val cycleKwh = month.filter { it.dayKey >= cycleStartKey }.sumOf { it.totalWh } / 1000.0
+        val todayKey = TelemetryRepository.todayKey()
+        val cycleDays = month.filter { it.dayKey >= cycleStartKey }
+        val priorCycleKwh = cycleDays.filter { it.dayKey < todayKey }.sumOf { it.totalWh } / 1000.0
+        val todayKwh = (cycleDays.firstOrNull { it.dayKey == todayKey }?.totalWh ?: 0.0) / 1000.0
+        val cycleKwh = priorCycleKwh + todayKwh
+        val todayCostInr = TariffCalculator.periodEnergyCostInr(priorCycleKwh, todayKwh, cfg.tariff)
         HistoryUiState(
             range = range,
             todayHours = hours,
@@ -282,6 +314,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             cycleKwh = cycleKwh,
             tariffConfig = cfg.tariff,
             slabBreakdown = TariffCalculator.slabBreakdown(cycleKwh, cfg.tariff),
+            todayCostInr = todayCostInr,
         )
     }.combine(repo.observeRecentEvents(25)) { state, events ->
         state.copy(recentEvents = events)
@@ -298,7 +331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.Eagerly,
+        started = SharingStarted.WhileSubscribed(5_000L),
         initialValue = HistoryUiState(),
     )
 
@@ -315,13 +348,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onPermissionsReadyAndActive() {
+        _bleReadyAndActive.value = true
         repo.refreshTodayKeyIfNeeded()
-        val cfg = configState.value
-        val mac = cfg.plugMac
-        val key = cfg.securityKey
-        if (!mac.isNullOrBlank() && !key.isNullOrBlank()) {
-            transport.startMonitoring(mac, key)
-        }
     }
 
     fun refreshDayRollover() {
@@ -329,6 +357,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppBackgrounded() {
+        _bleReadyAndActive.value = false
         viewModelScope.launch {
             repo.flushPendingSamples()
             if (!configState.value.safety.backgroundMonitoringEnabled) {
@@ -355,6 +384,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .collect { plugs ->
                     _setupState.value = _setupState.value.copy(discoveredPlugs = plugs)
                 }
+            _setupState.value = _setupState.value.copy(isScanning = false)
         }
     }
 
@@ -364,7 +394,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _setupState.value = _setupState.value.copy(isScanning = false)
     }
 
-    fun importExistingPlug(macAddress: String, plugName: String?, securityKey: String) {
+    fun importExistingPlug(
+        macAddress: String,
+        plugName: String?,
+        securityKey: String,
+        clearPreviousHistory: Boolean = false,
+    ) {
         val trimmedMac = macAddress.trim().uppercase()
         val trimmedKey = securityKey.trim()
         if (!MAC_REGEX.matches(trimmedMac)) {
@@ -388,6 +423,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 statusMessage = "Verifying BLE link to $trimmedMac...",
             )
             transport.testConnection(trimmedMac).onSuccess { modelInfo ->
+                if (clearPreviousHistory) {
+                    repo.clearAllHistory()
+                    _liveSeries.value = emptyList()
+                }
                 store.savePlugCredentials(
                     mac = trimmedMac,
                     name = plugName,
@@ -417,6 +456,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ssid: String,
         password: String,
         securityKey: String,
+        clearPreviousHistory: Boolean = false,
     ) {
         val trimmedMac = macAddress.trim().uppercase()
         if (!MAC_REGEX.matches(trimmedMac)) {
@@ -444,6 +484,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             ) {
                 is ProvisionResult.Success -> {
+                    if (clearPreviousHistory) {
+                        repo.clearAllHistory()
+                        _liveSeries.value = emptyList()
+                    }
                     store.savePlugCredentials(
                         mac = trimmedMac,
                         name = plugName,
@@ -476,12 +520,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleRelay(targetOn: Boolean) {
         _actionError.value = null
         viewModelScope.launch {
-            transport.setRelay(targetOn).onSuccess {
-                _relayConfirmedEvent.tryEmit(targetOn)
-            }.onFailure { err ->
-                delay(2_200L)
-                if (transport.connectionState.value !is TransportConnectionState.Connected) {
-                    _actionError.value = humanizeBleError(err.message)
+            when (val result = transport.setRelay(targetOn)) {
+                is RelayCommandResult.Confirmed -> {
+                    if (result.relayOn == targetOn) {
+                        _relayConfirmedEvent.tryEmit(result.relayOn)
+                    } else {
+                        lastActionErrorAtMs = System.currentTimeMillis()
+                        _actionError.value = "Relay stayed ${if (result.relayOn) "ON" else "OFF"} instead of switching."
+                    }
+                }
+                is RelayCommandResult.StateMismatch -> {
+                    lastActionErrorAtMs = System.currentTimeMillis()
+                    val actual = when (result.observedRelayOn) {
+                        true -> "ON"
+                        false -> "OFF"
+                        null -> "unknown"
+                    }
+                    _actionError.value = "Relay did not switch as requested (observed $actual)."
+                }
+                is RelayCommandResult.Failed -> {
+                    delay(1_200L)
+                    lastActionErrorAtMs = System.currentTimeMillis()
+                    _actionError.value = humanizeBleError(result.message)
                 }
             }
         }
@@ -527,14 +587,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTariffPreset(presetId: TariffPresetId) {
         viewModelScope.launch {
-            val current = configState.value.tariff
-            val next = TariffConfig.forPreset(presetId).copy(
-                billingCycleResetDay = current.billingCycleResetDay,
-                householdBaselineKwh = current.householdBaselineKwh,
-                includeFixedCharge = current.includeFixedCharge,
-                contractedKw = current.contractedKw,
-            )
-            store.updateTariff(next)
+            store.updateTariff { current ->
+                TariffConfig.forPreset(presetId).copy(
+                    billingCycleResetDay = current.billingCycleResetDay,
+                    householdBaselineKwh = current.householdBaselineKwh,
+                    includeFixedCharge = current.includeFixedCharge,
+                    contractedKw = current.contractedKw,
+                )
+            }
         }
     }
 
@@ -547,8 +607,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         contractedKw: Double? = null,
     ) {
         viewModelScope.launch {
-            val cur = configState.value.tariff
-            store.updateTariff(
+            store.updateTariff { cur ->
                 cur.copy(
                     flatRateInr = flatRateInr ?: cur.flatRateInr,
                     billingCycleResetDay = (resetDay ?: cur.billingCycleResetDay).coerceIn(1, 28),
@@ -557,7 +616,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     includeFixedCharge = includeFixed ?: cur.includeFixedCharge,
                     contractedKw = (contractedKw ?: cur.contractedKw).coerceIn(0.1, 50.0),
                 )
-            )
+            }
         }
     }
 
@@ -572,33 +631,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun captureZeroOffsetFromLive() {
         val rawW = transport.liveReading.value?.rawWatts ?: return
         viewModelScope.launch {
-            val cur = configState.value.calibration
-            store.updateCalibration(cur.copy(zeroOffsetWatts = rawW.coerceIn(0.0, 15.0)))
+            store.updateCalibration { cur ->
+                cur.copy(zeroOffsetWatts = rawW.coerceIn(0.0, 15.0))
+            }
         }
     }
 
-    fun calibrateWithKnownLoad(knownWatts: Double) {
-        val rawW = transport.liveReading.value?.rawWatts ?: return
-        val zeroOffset = configState.value.calibration.zeroOffsetWatts
-        val netRaw = rawW - zeroOffset
-        if (knownWatts <= 0.0 || netRaw <= 0.5) return
-        val newGain = (knownWatts / netRaw).coerceIn(0.5, 2.0)
+    fun calibrateWithKnownLoad(knownWatts: Double, approvedGain: Double? = null) {
+        val reading = transport.liveReading.value ?: return
+        val readingAgeMs = System.currentTimeMillis() - reading.timestampUtcMs
+        if (readingAgeMs > 15_000L) return
+        val targetGain = approvedGain ?: run {
+            val zeroOffset = configState.value.calibration.zeroOffsetWatts
+            val netRaw = reading.rawWatts - zeroOffset
+            if (knownWatts <= 0.0 || netRaw <= 0.5) return
+            (knownWatts / netRaw).coerceIn(0.5, 2.0)
+        }
         viewModelScope.launch {
-            store.updateCalibration(
-                configState.value.calibration.copy(gainMultiplier = newGain)
-            )
+            store.updateCalibration { cur ->
+                cur.copy(gainMultiplier = targetGain.coerceIn(0.5, 2.0))
+            }
         }
     }
 
     fun resetCalibration() {
         viewModelScope.launch {
-            store.updateCalibration(CalibrationConfig())
+            store.updateCalibration { CalibrationConfig() }
         }
     }
 
     fun updateSafety(transform: (SafetyConfig) -> SafetyConfig) {
         viewModelScope.launch {
-            store.updateSafety(transform(configState.value.safety))
+            store.updateSafety(transform)
         }
     }
 
@@ -618,8 +682,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleBackgroundMonitoring(enabled: Boolean) {
         viewModelScope.launch {
-            val updated = configState.value.safety.copy(backgroundMonitoringEnabled = enabled)
-            store.updateSafety(updated)
+            store.updateSafety { it.copy(backgroundMonitoringEnabled = enabled) }
             if (enabled) {
                 PlugMonitorService.start(app)
             } else {
@@ -646,6 +709,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearExportMessage() {
         _exportMessage.value = null
+    }
+
+    fun forgetPlugAndClearHistory() {
+        viewModelScope.launch {
+            transport.stopMonitoring()
+            PlugMonitorService.stop(app)
+            repo.clearAllHistory()
+            store.clearPlugCredentials()
+            _liveSeries.value = emptyList()
+            _actionError.value = null
+            _selectedTab.value = MainTab.SETUP
+        }
     }
 
     companion object {

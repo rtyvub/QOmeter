@@ -2,6 +2,7 @@ package com.qometer.ui
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -131,6 +132,15 @@ fun LiveMonitorScreen(
     val conn = uiState.connectionState
     val isSwitching = conn is TransportConnectionState.Switching
     val isConnected = conn is TransportConnectionState.Connected
+    var nowWallMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isConnected, reading?.timestampUtcMs) {
+        while (isConnected) {
+            nowWallMs = System.currentTimeMillis()
+            delay(2_000L)
+        }
+    }
+    val readingAgeMs = if (reading != null) nowWallMs - reading.timestampUtcMs else 0L
+    val isTelemetryStale = isConnected && !isSwitching && (reading == null || readingAgeMs > 10_000L)
     val relayOn = when (conn) {
         is TransportConnectionState.Switching -> conn.targetRelayOn
         else -> reading?.relayOn ?: false
@@ -202,7 +212,11 @@ fun LiveMonitorScreen(
                 )
             }
             Spacer(Modifier.width(12.dp))
-            StatusPill(connectionState = conn)
+            StatusPill(
+                connectionState = conn,
+                isTelemetryStale = isTelemetryStale,
+                staleAgeSec = (readingAgeMs / 1000L).coerceAtLeast(1L),
+            )
         }
 
         uiState.actionError?.let { err ->
@@ -483,7 +497,8 @@ fun LiveMonitorScreen(
 
             GlacierPowerChart(
                 samples = uiState.recentSamples,
-                isLive = isConnected,
+                windowDurationMs = uiState.liveWindow.durationMs,
+                isLive = isConnected && !isTelemetryStale,
                 scrubIndex = scrubIndex,
                 onScrubIndexChange = { scrubIndex = it },
                 modifier = Modifier
@@ -596,15 +611,20 @@ fun LiveMonitorScreen(
 }
 
 @Composable
-private fun StatusPill(connectionState: TransportConnectionState) {
+private fun StatusPill(
+    connectionState: TransportConnectionState,
+    isTelemetryStale: Boolean = false,
+    staleAgeSec: Long = 0L,
+) {
     val colors = QOTheme.colors
-    val (label, dotColor) = when (connectionState) {
-        is TransportConnectionState.Connected -> "BLE Live" to colors.emerald
-        is TransportConnectionState.Switching -> "Switching..." to colors.amber
-        is TransportConnectionState.Connecting, TransportConnectionState.Scanning ->
-            "Connecting" to colors.amber
-        is TransportConnectionState.Disconnected -> "Paused" to colors.coralRose
-        TransportConnectionState.Idle -> "Paused" to colors.coolZinc
+    val (label, dotColor) = when {
+        connectionState is TransportConnectionState.Connected && isTelemetryStale ->
+            "Stale (${staleAgeSec}s)" to colors.amber
+        connectionState is TransportConnectionState.Connected -> "BLE Live" to colors.emerald
+        connectionState is TransportConnectionState.Switching -> "Switching..." to colors.amber
+        connectionState is TransportConnectionState.Connecting -> "Connecting" to colors.amber
+        connectionState is TransportConnectionState.Disconnected -> "Paused" to colors.coralRose
+        else -> "Paused" to colors.coolZinc
     }
 
     val shouldPulse = connectionState is TransportConnectionState.Connected ||
@@ -682,11 +702,21 @@ private fun SculptedPowerButton(
                 val down = awaitFirstDown(requireUnconsumed = false)
                 down.consume()
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                val startElapsed = SystemClock.elapsedRealtime()
+                val holdDurationMs = 1_500L
                 val holdJob = scope.launch {
                     holdProgress.snapTo(0f)
-                    holdProgress.animateTo(1f, animationSpec = tween(1500, easing = LinearEasing))
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onConfirmedPress()
+                    while (true) {
+                        val elapsed = SystemClock.elapsedRealtime() - startElapsed
+                        val progress = (elapsed.toFloat() / holdDurationMs).coerceIn(0f, 1f)
+                        holdProgress.snapTo(progress)
+                        if (elapsed >= holdDurationMs) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onConfirmedPress()
+                            break
+                        }
+                        delay(32L)
+                    }
                 }
                 val up = waitForUpOrCancellation()
                 if (holdJob.isActive) {
@@ -1061,6 +1091,7 @@ private fun BillingStatColumn(
 @Composable
 private fun GlacierPowerChart(
     samples: List<LiveSamplePoint>,
+    windowDurationMs: Long,
     isLive: Boolean,
     scrubIndex: Int?,
     onScrubIndexChange: (Int?) -> Unit,
@@ -1071,6 +1102,9 @@ private fun GlacierPowerChart(
     val peak = max(10.0, (samples.maxOfOrNull { it.watts } ?: 0.0) * 1.15)
     val mid = peak / 2.0
     var lastHapticIdx by remember { mutableIntStateOf(-1) }
+    val endTs = samples.lastOrNull()?.timestampUtcMs ?: 0L
+    val startTs = endTs - max(1_000L, windowDurationMs)
+    val spanMs = max(1_000L, endTs - startTs).toFloat()
 
     val haloRadiusState = if (isLive && samples.isNotEmpty() && scrubIndex == null) {
         val pulseTransition = rememberInfiniteTransition(label = "live_dot")
@@ -1116,12 +1150,21 @@ private fun GlacierPowerChart(
             modifier = Modifier
                 .weight(1f)
                 .height(148.dp)
-                .pointerInput(samples) {
+                .pointerInput(samples, windowDurationMs) {
                     if (samples.isEmpty()) return@pointerInput
                     fun indexForX(x: Float, widthPx: Float): Int {
                         if (samples.size <= 1 || widthPx <= 0f) return 0
-                        val frac = (x / widthPx).coerceIn(0f, 1f)
-                        return (frac * (samples.size - 1)).roundToInt().coerceIn(0, samples.lastIndex)
+                        var bestIdx = 0
+                        var bestDist = Float.MAX_VALUE
+                        for (i in samples.indices) {
+                            val sx = (((samples[i].timestampUtcMs - startTs).toFloat() / spanMs).coerceIn(0f, 1f)) * widthPx
+                            val d = kotlin.math.abs(sx - x)
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestIdx = i
+                            }
+                        }
+                        return bestIdx
                     }
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
@@ -1187,29 +1230,58 @@ private fun GlacierPowerChart(
                             val y = bottomY - ((samples[0].watts / peak).toFloat().coerceIn(0f, 1f) * chartHeight)
                             listOf(Offset(0f, y), Offset(size.width, y))
                         } else {
-                            val stepX = size.width / (samples.size - 1).toFloat()
                             List(samples.size) { idx ->
-                                val x = idx * stepX
+                                val frac = ((samples[idx].timestampUtcMs - startTs).toFloat() / spanMs).coerceIn(0f, 1f)
+                                val x = frac * size.width
                                 val y = bottomY - ((samples[idx].watts / peak).toFloat().coerceIn(0f, 1f) * chartHeight)
                                 Offset(x, y)
                             }
                         }
 
-                        val linePath = Path().apply {
-                            moveTo(points.first().x, points.first().y)
-                            for (i in 1 until points.size) {
-                                val prev = points[i - 1]
-                                val curr = points[i]
-                                val ctrlX = (prev.x + curr.x) / 2f
-                                cubicTo(ctrlX, prev.y, ctrlX, curr.y, curr.x, curr.y)
+                        // Break segments across telemetry gaps > 6 seconds instead of drawing false ramps.
+                        val segments = mutableListOf<List<Offset>>()
+                        var currentSeg = mutableListOf(points.first())
+                        for (i in 1 until points.size) {
+                            val gapMs = if (samples.size > 1) {
+                                samples[i].timestampUtcMs - samples[i - 1].timestampUtcMs
+                            } else {
+                                0L
+                            }
+                            if (gapMs > 6_000L) {
+                                segments += currentSeg
+                                currentSeg = mutableListOf(points[i])
+                            } else {
+                                currentSeg += points[i]
                             }
                         }
+                        segments += currentSeg
 
-                        val fillPath = Path().apply {
-                            addPath(linePath)
-                            lineTo(points.last().x, bottomY)
-                            lineTo(points.first().x, bottomY)
-                            close()
+                        val linePath = Path()
+                        val fillPath = Path()
+                        for (seg in segments) {
+                            if (seg.size == 1) {
+                                val pt = seg.first()
+                                linePath.moveTo(pt.x - 1f, pt.y)
+                                linePath.lineTo(pt.x + 1f, pt.y)
+                            } else {
+                                val segLine = Path().apply {
+                                    moveTo(seg.first().x, seg.first().y)
+                                    for (j in 1 until seg.size) {
+                                        val prev = seg[j - 1]
+                                        val curr = seg[j]
+                                        val ctrlX = (prev.x + curr.x) / 2f
+                                        cubicTo(ctrlX, prev.y, ctrlX, curr.y, curr.x, curr.y)
+                                    }
+                                }
+                                linePath.addPath(segLine)
+                                val segFill = Path().apply {
+                                    addPath(segLine)
+                                    lineTo(seg.last().x, bottomY)
+                                    lineTo(seg.first().x, bottomY)
+                                    close()
+                                }
+                                fillPath.addPath(segFill)
+                            }
                         }
 
                         val fillBrush = Brush.verticalGradient(

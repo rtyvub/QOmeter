@@ -161,6 +161,7 @@ class MainActivity : ComponentActivity() {
                         val historyState by viewModel.historyUiState.collectAsStateWithLifecycle()
                         val safetyRuntime by viewModel.safetyRuntimeState.collectAsStateWithLifecycle()
                         val lastDiagnostic by viewModel.lastDiagnosticError.collectAsStateWithLifecycle()
+                        val isMonitorServiceRunning by viewModel.isMonitorServiceRunning.collectAsStateWithLifecycle()
 
                         Column(
                             modifier = Modifier
@@ -187,12 +188,14 @@ class MainActivity : ComponentActivity() {
                                         uiState = historyState,
                                         onSelectRange = viewModel::selectHistoryRange,
                                         onExportCsvToUri = viewModel::exportCsvToUri,
+                                        onClearExportMessage = viewModel::clearExportMessage,
                                     )
 
                                     MainTab.SAFETY -> SafetyScreen(
                                         safety = config.safety,
                                         runtimeState = safetyRuntime,
                                         connectionState = liveState.connectionState,
+                                        isMonitorServiceRunning = isMonitorServiceRunning,
                                         onToggleBackgroundMonitoring = viewModel::toggleBackgroundMonitoring,
                                         onUpdateSafety = viewModel::updateSafety,
                                         onStartCountdown = viewModel::startCountdownTimer,
@@ -210,14 +213,21 @@ class MainActivity : ComponentActivity() {
                                         onUpdatePlugLabel = viewModel::updatePlugLabel,
                                         onStartScan = viewModel::startBleScan,
                                         onStopScan = viewModel::stopBleScan,
-                                        onImportPlug = viewModel::importExistingPlug,
-                                        onProvisionNewKey = viewModel::provisionNewKey,
+                                        onImportPlug = { mac, name, key, clearOld ->
+                                            viewModel.importExistingPlug(mac, name, key, clearOld)
+                                        },
+                                        onProvisionNewKey = { mac, name, ssid, pass, key, clearOld ->
+                                            viewModel.provisionNewKey(mac, name, ssid, pass, key, clearOld)
+                                        },
                                         onSelectTariffPreset = viewModel::selectTariffPreset,
                                         onUpdateTariffDetails = viewModel::updateTariffDetails,
                                         onCaptureZeroOffset = viewModel::captureZeroOffsetFromLive,
                                         onPreviewCalibrationGain = viewModel::previewCalibrationGain,
-                                        onCalibrateKnownLoad = viewModel::calibrateWithKnownLoad,
+                                        onCalibrateKnownLoad = { kw, gain ->
+                                            viewModel.calibrateWithKnownLoad(kw, gain)
+                                        },
                                         onResetCalibration = viewModel::resetCalibration,
+                                        onForgetPlugAndHistory = viewModel::forgetPlugAndClearHistory,
                                     )
                                 }
                             }
@@ -247,11 +257,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requiredBlePermissions(): Array<String> = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.POST_NOTIFICATIONS,
-        )
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> arrayOf(
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT,

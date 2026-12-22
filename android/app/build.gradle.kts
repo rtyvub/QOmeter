@@ -15,6 +15,19 @@ val keystoreProperties = Properties().apply {
     }
 }
 
+val releaseStorePath: String? = System.getenv("QOMETER_KEYSTORE_PATH")
+    ?: keystoreProperties.getProperty("storeFile")
+val releaseStorePassword: String? = System.getenv("QOMETER_KEYSTORE_PASSWORD")
+    ?: keystoreProperties.getProperty("storePassword")
+val releaseKeyAlias: String? = System.getenv("QOMETER_KEY_ALIAS")
+    ?: keystoreProperties.getProperty("keyAlias")
+val releaseKeyPassword: String? = System.getenv("QOMETER_KEY_PASSWORD")
+    ?: keystoreProperties.getProperty("keyPassword")
+val hasReleaseSigning: Boolean = !releaseStorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 android {
     namespace = "com.qometer"
 
@@ -28,24 +41,11 @@ android {
         applicationId = "com.qometer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.3.0"
+        versionCode = 3
+        versionName = "0.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-
-    val releaseStorePath = System.getenv("QOMETER_KEYSTORE_PATH")
-        ?: keystoreProperties.getProperty("storeFile")
-    val releaseStorePassword = System.getenv("QOMETER_KEYSTORE_PASSWORD")
-        ?: keystoreProperties.getProperty("storePassword")
-    val releaseKeyAlias = System.getenv("QOMETER_KEY_ALIAS")
-        ?: keystoreProperties.getProperty("keyAlias")
-    val releaseKeyPassword = System.getenv("QOMETER_KEY_PASSWORD")
-        ?: keystoreProperties.getProperty("keyPassword")
-    val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
-        !releaseStorePassword.isNullOrBlank() &&
-        !releaseKeyAlias.isNullOrBlank() &&
-        !releaseKeyPassword.isNullOrBlank()
 
     signingConfigs {
         if (hasReleaseSigning) {
@@ -63,11 +63,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -88,6 +84,12 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests.all {
+            it.maxHeapSize = "256m"
+        }
+    }
+
     packaging {
         resources {
             excludes += setOf(
@@ -102,6 +104,20 @@ android {
 
 ksp {
     arg("room.generateKotlin", "true")
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+gradle.taskGraph.whenReady {
+    val buildingReleaseArtifact = allTasks.any {
+        it.name.equals("assembleRelease", ignoreCase = true) ||
+            it.name.equals("bundleRelease", ignoreCase = true) ||
+            it.name.equals("packageRelease", ignoreCase = true)
+    }
+    if (buildingReleaseArtifact && !hasReleaseSigning) {
+        throw GradleException(
+            "Release signing configuration missing. Provide android/keystore.properties or QOMETER_KEYSTORE_* environment variables."
+        )
+    }
 }
 
 dependencies {
@@ -124,7 +140,6 @@ dependencies {
     implementation(libs.tink.android)
 
     implementation(libs.androidx.room.runtime)
-    implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
     testImplementation(libs.junit)

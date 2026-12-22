@@ -5,23 +5,23 @@ import com.qometer.ble.TelemetryParser
 import com.qometer.ble.VoltageCarryFilter
 import com.qometer.data.db.DailyStatEntity
 import com.qometer.data.db.HourlyStatEntity
+import com.qometer.data.db.PlugEventDao
 import com.qometer.data.db.PlugEventEntity
-import com.qometer.data.db.QometerDatabase
+import com.qometer.data.db.PowerSampleDao
 import com.qometer.data.db.PowerSampleEntity
+import com.qometer.data.db.QometerDatabase
+import com.qometer.data.db.StatsDao
+import com.qometer.data.db.TelemetryTransactionDao
 import com.qometer.domain.SessionBenchmarkRecord
 import com.qometer.domain.TariffCalculator
 import com.qometer.domain.TariffConfig
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.BufferedWriter
@@ -38,14 +38,42 @@ import kotlin.math.max
 import kotlin.math.min
 
 class TelemetryRepository(
-    private val db: QometerDatabase,
-    private val store: SecurePlugStore,
+    private val sampleDao: PowerSampleDao,
+    private val statsDao: StatsDao,
+    private val eventDao: PlugEventDao,
+    private val txDao: TelemetryTransactionDao,
+    private val sessionStore: SessionStateStore,
     private val pollIntervalMs: Long = 1500L,
+    private val zoneId: ZoneId = ZoneId.systemDefault(),
 ) {
-    private val sampleDao = db.powerSampleDao()
-    private val statsDao = db.statsDao()
-    private val eventDao = db.plugEventDao()
-    private val txDao = db.telemetryTransactionDao()
+    constructor(
+        db: QometerDatabase,
+        store: SecurePlugStore,
+        pollIntervalMs: Long = 1500L,
+    ) : this(
+        sampleDao = db.powerSampleDao(),
+        statsDao = db.statsDao(),
+        eventDao = db.plugEventDao(),
+        txDao = db.telemetryTransactionDao(),
+        sessionStore = object : SessionStateStore {
+            override suspend fun readActiveSession(): SessionBenchmarkRecord? =
+                store.state.first().activeSession
+
+            override suspend fun writeSessions(
+                transform: (active: SessionBenchmarkRecord?, lastCompleted: SessionBenchmarkRecord?) -> Pair<SessionBenchmarkRecord?, SessionBenchmarkRecord?>,
+            ) {
+                store.updateSessions(transform)
+            }
+        },
+        pollIntervalMs = pollIntervalMs,
+    )
+
+    interface SessionStateStore {
+        suspend fun readActiveSession(): SessionBenchmarkRecord?
+        suspend fun writeSessions(
+            transform: (active: SessionBenchmarkRecord?, lastCompleted: SessionBenchmarkRecord?) -> Pair<SessionBenchmarkRecord?, SessionBenchmarkRecord?>,
+        )
+    }
 
     private val bufferMutex = Mutex()
     private val sampleBuffer = mutableListOf<PowerSampleEntity>()
@@ -64,10 +92,10 @@ class TelemetryRepository(
     private val _liveActiveSession = MutableStateFlow<SessionBenchmarkRecord?>(null)
     val liveActiveSession: StateFlow<SessionBenchmarkRecord?> = _liveActiveSession.asStateFlow()
 
-    private val currentDayKey = MutableStateFlow(todayKey())
+    private val currentDayKey = MutableStateFlow(todayKey(zoneId))
 
     fun refreshTodayKeyIfNeeded() {
-        val today = todayKey()
+        val today = todayKey(zoneId)
         if (currentDayKey.value != today) {
             currentDayKey.value = today
         }
@@ -77,18 +105,10 @@ class TelemetryRepository(
     fun observeTodayStat(): Flow<DailyStatEntity?> =
         currentDayKey.flatMapLatest { key -> statsDao.observeDay(key) }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    fun observeCycleKwh(tariffFlow: Flow<TariffConfig>): Flow<Double> =
-        combine(currentDayKey, tariffFlow) { dayKey, tariff ->
-            cycleStartDayKey(tariff.billingCycleResetDay, LocalDate.parse(dayKey))
-        }
-            .distinctUntilChanged()
-            .flatMapLatest { startKey ->
-                statsDao.observeCycleWhSince(startKey).map { it / 1000.0 }
-            }
-
-    fun observeRecentSamples(limit: Int = 120): Flow<List<PowerSampleEntity>> =
-        sampleDao.observeRecent(limit)
+    suspend fun getRecentSamplesOnce(limit: Int = 1200): List<PowerSampleEntity> {
+        flushPendingSamples()
+        return sampleDao.getRecentOnce(limit)
+    }
 
     fun observeRecentEvents(limit: Int = 20): Flow<List<PlugEventEntity>> =
         eventDao.observeRecentEvents(limit)
@@ -98,63 +118,74 @@ class TelemetryRepository(
     fun observeLoggedDaysDesc(): Flow<List<DailyStatEntity>> = statsDao.observeLoggedDaysDesc()
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun observeTodayHours(): Flow<List<HourlyStatEntity>> =
-        currentDayKey.flatMapLatest { dayKey ->
-            val startOfDayMs = LocalDate.parse(dayKey)
-                .atStartOfDay(ZoneId.systemDefault())
-                .toInstant()
-                .toEpochMilli()
-            statsDao.observeHoursSince(startOfDayMs)
+    fun observeDailyHistory(days: Int): Flow<List<DailyStatEntity>> =
+        currentDayKey.flatMapLatest { key ->
+            val start = LocalDate.parse(key)
+                .minusDays((days - 1).coerceAtLeast(0).toLong())
+                .format(DateTimeFormatter.ISO_LOCAL_DATE)
+            statsDao.observeDaysSince(start)
         }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun observeDailyHistory(daysBack: Int): Flow<List<DailyStatEntity>> =
-        currentDayKey.flatMapLatest { dayKey ->
-            val startKey = LocalDate.parse(dayKey)
-                .minusDays(daysBack.toLong() - 1L)
-                .format(DateTimeFormatter.ISO_LOCAL_DATE)
-            statsDao.observeDaysSince(startKey)
+    fun observeTodayHours(): Flow<List<HourlyStatEntity>> =
+        currentDayKey.flatMapLatest { key ->
+            val startMs = LocalDate.parse(key).atStartOfDay(zoneId).toInstant().toEpochMilli()
+            statsDao.observeHoursSince(startMs)
         }
 
     suspend fun exportSamplesCsvTo(outputStream: OutputStream): Int {
         flushPendingSamples()
-        val samples = sampleDao.getAllOrdered()
-        val zone = ZoneId.systemDefault()
+        var afterId = 0L
+        var count = 0
         BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8)).use { writer ->
             writer.write("timestamp_utc_ms,local_time,relay_on,raw_watts,calibrated_watts,voltage_v,current_a\n")
-            for (s in samples) {
-                val iso = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
-                    Instant.ofEpochMilli(s.timestampUtcMs).atZone(zone)
-                )
-                val vStr = s.voltageVolts?.let { String.format(Locale.US, "%.2f", it) } ?: ""
-                writer.write(s.timestampUtcMs.toString())
-                writer.write(",")
-                writer.write(iso)
-                writer.write(",")
-                writer.write(if (s.relayOn) "1" else "0")
-                writer.write(",")
-                writer.write(String.format(Locale.US, "%.2f", s.rawWatts))
-                writer.write(",")
-                writer.write(String.format(Locale.US, "%.2f", s.calibratedWatts))
-                writer.write(",")
-                writer.write(vStr)
-                writer.write(",")
-                writer.write(String.format(Locale.US, "%.3f", s.currentAmps))
-                writer.write("\n")
+            while (true) {
+                val page = sampleDao.getPageAfter(afterId, EXPORT_PAGE_SIZE)
+                if (page.isEmpty()) break
+                for (s in page) {
+                    val iso = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
+                        Instant.ofEpochMilli(s.timestampUtcMs).atZone(zoneId)
+                    )
+                    val vStr = s.voltageVolts?.let { String.format(Locale.US, "%.2f", it) } ?: ""
+                    writer.write(s.timestampUtcMs.toString())
+                    writer.write(",")
+                    writer.write(iso)
+                    writer.write(",")
+                    writer.write(if (s.relayOn) "1" else "0")
+                    writer.write(",")
+                    writer.write(String.format(Locale.US, "%.2f", s.rawWatts))
+                    writer.write(",")
+                    writer.write(String.format(Locale.US, "%.2f", s.calibratedWatts))
+                    writer.write(",")
+                    writer.write(vStr)
+                    writer.write(",")
+                    writer.write(String.format(Locale.US, "%.3f", s.currentAmps))
+                    writer.write("\n")
+                }
+                afterId = page.last().id
+                count += page.size
+                if (page.size < EXPORT_PAGE_SIZE) break
             }
+            writer.flush()
         }
-        return samples.size
-    }
-
-    suspend fun exportSamplesAsCsv(): String {
-        val baos = java.io.ByteArrayOutputStream()
-        exportSamplesCsvTo(baos)
-        return baos.toString(StandardCharsets.UTF_8.name())
+        return count
     }
 
     suspend fun onLiveSample(reading: LiveTelemetryReading, tariff: TariffConfig) {
         bufferMutex.withLock {
             val nowMs = reading.timestampUtcMs
+            val zdt = Instant.ofEpochMilli(nowMs).atZone(zoneId)
+            val hourStartMs = zdt.truncatedTo(ChronoUnit.HOURS).toInstant().toEpochMilli()
+            val sampleDate = zdt.toLocalDate()
+            val dayKey = sampleDate.format(DateTimeFormatter.ISO_LOCAL_DATE)
+
+            // Flush accumulated hour/day BEFORE switching aggregate keys across hour/midnight rollover.
+            val hourChanged = cachedHour != null && cachedHour!!.hourStartUtcMs != hourStartMs
+            val dayChanged = cachedDay != null && cachedDay!!.dayKey != dayKey
+            if (hourChanged || dayChanged) {
+                flushLocked()
+            }
+
             val prevMs = lastSampleTimestampMs
             val deltaMs = if (prevMs != null) nowMs - prevMs else 0L
             lastSampleTimestampMs = nowMs
@@ -186,9 +217,6 @@ class TelemetryRepository(
                 syncedToBridge = false,
             )
 
-            val zdt = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault())
-            val hourStartMs = zdt.truncatedTo(ChronoUnit.HOURS).toInstant().toEpochMilli()
-            val dayKey = zdt.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
             currentDayKey.value = dayKey
 
             if (lastPruneDayKey != dayKey) {
@@ -196,7 +224,7 @@ class TelemetryRepository(
                 sampleDao.pruneOlderThan(nowMs - RAW_SAMPLE_RETENTION_MS)
             }
 
-            val cycleStartKey = cycleStartDayKey(tariff.billingCycleResetDay)
+            val cycleStartKey = cycleStartDayKey(tariff.billingCycleResetDay, sampleDate)
             val cacheTag = "$dayKey|$cycleStartKey"
             if (cachedCycleBaseKey != cacheTag) {
                 cachedCycleBaseKey = cacheTag
@@ -305,6 +333,23 @@ class TelemetryRepository(
         }
     }
 
+    suspend fun clearAllHistory() {
+        bufferMutex.withLock {
+            sampleBuffer.clear()
+            cachedHour = null
+            cachedDay = null
+            lastSampleTimestampMs = null
+            monitoredRemainderMs = 0L
+            onRemainderMs = 0L
+            cachedCycleBaseKey = null
+            cachedCycleBaseKwh = 0.0
+            _liveActiveSession.value = null
+            sessionDirty = false
+            txDao.clearAllHistory(sampleDao, statsDao, eventDao)
+            sessionStore.writeSessions { _, _ -> null to null }
+        }
+    }
+
     suspend fun recordEvent(
         eventType: String,
         details: String,
@@ -336,7 +381,7 @@ class TelemetryRepository(
             sessionLoaded = true
             sessionDirty = false
             _liveActiveSession.value = started
-            store.updateSessions { _, last -> started to last }
+            sessionStore.writeSessions { _, last -> started to last }
         }
     }
 
@@ -348,7 +393,7 @@ class TelemetryRepository(
             _liveActiveSession.value = null
             sessionDirty = false
             flushLocked()
-            store.updateSessions { _, _ -> null to completed }
+            sessionStore.writeSessions { _, _ -> null to completed }
         }
     }
 
@@ -356,7 +401,7 @@ class TelemetryRepository(
         bufferMutex.withLock {
             ensureSessionLoadedLocked()
             val active = _liveActiveSession.value
-            store.updateSessions { _, _ -> active to null }
+            sessionStore.writeSessions { _, _ -> active to null }
         }
     }
 
@@ -369,19 +414,19 @@ class TelemetryRepository(
     private suspend fun ensureSessionLoadedLocked() {
         if (!sessionLoaded) {
             sessionLoaded = true
-            _liveActiveSession.value = store.state.first().activeSession
+            _liveActiveSession.value = sessionStore.readActiveSession()
         }
     }
 
     private suspend fun flushLocked() {
         if (sampleBuffer.isEmpty() && cachedHour == null && cachedDay == null && !sessionDirty) return
         val copy = sampleBuffer.toList()
-        sampleBuffer.clear()
         val hour = cachedHour?.let {
             if (it.minWatts == Double.MAX_VALUE) it.copy(minWatts = 0.0) else it
         }
         val day = cachedDay
         if (copy.isNotEmpty() || hour != null || day != null) {
+            // Persist atomically first; retain buffers if the transaction throws.
             txDao.flushBatch(
                 sampleDao = sampleDao,
                 statsDao = statsDao,
@@ -390,20 +435,33 @@ class TelemetryRepository(
                 updatedDay = day,
             )
         }
+        sampleBuffer.clear()
+        cachedHour = null
+        cachedDay = null
+
         if (sessionDirty && sessionLoaded) {
             val active = _liveActiveSession.value
-            store.updateSessions { _, last -> active to last }
+            sessionStore.writeSessions { _, last -> active to last }
             sessionDirty = false
         }
     }
 
     companion object {
-        private const val BATCH_SIZE = 5 // ~7.5s of 1.5s samples per Room transaction
+        private const val BATCH_SIZE = 5
+        private const val EXPORT_PAGE_SIZE = 2_000
         private const val RAW_SAMPLE_RETENTION_MS = 14L * 24L * 3600L * 1000L
-        private val IMMEDIATE_FLUSH_EVENTS = setOf("RELAY_ON", "RELAY_OFF", "OVERLOAD_TRIP", "IDLE_TRIP")
+        private val IMMEDIATE_FLUSH_EVENTS = setOf(
+            "RELAY_ON",
+            "RELAY_OFF",
+            "OVERLOAD_TRIP",
+            "IDLE_TRIP",
+            "TIMER_OFF",
+            "CAP_TRIP",
+            "SHUTOFF_FAILED",
+        )
 
-        fun todayKey(): String =
-            LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+        fun todayKey(zoneId: ZoneId = ZoneId.systemDefault()): String =
+            LocalDate.now(zoneId).format(DateTimeFormatter.ISO_LOCAL_DATE)
 
         fun computeStreakDays(
             loggedDayKeysDesc: List<String>,

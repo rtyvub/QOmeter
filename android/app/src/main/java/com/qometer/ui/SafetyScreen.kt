@@ -1,5 +1,10 @@
 package com.qometer.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,7 +54,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -76,6 +83,7 @@ fun SafetyScreen(
     safety: SafetyConfig,
     runtimeState: SafetyRuntimeState,
     connectionState: TransportConnectionState,
+    isMonitorServiceRunning: Boolean = false,
     onToggleBackgroundMonitoring: (Boolean) -> Unit,
     onUpdateSafety: ((SafetyConfig) -> SafetyConfig) -> Unit,
     onStartCountdown: (Int) -> Unit,
@@ -83,8 +91,14 @@ fun SafetyScreen(
     onClearTripAlert: () -> Unit,
 ) {
     val colors = QOTheme.colors
+    val context = LocalContext.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var activeHelp by remember { mutableStateOf<HelpTopic?>(null) }
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        // Continuous monitoring runs cleanly even if notifications remain disabled.
+    }
 
     LaunchedEffect(safety.countdownEndUtcMs) {
         while (safety.countdownEndUtcMs != null) {
@@ -170,7 +184,18 @@ fun SafetyScreen(
                 }
                 Switch(
                     checked = safety.backgroundMonitoringEnabled,
-                    onCheckedChange = onToggleBackgroundMonitoring,
+                    onCheckedChange = { enabled ->
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val hasNotif = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!hasNotif) {
+                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                        onToggleBackgroundMonitoring(enabled)
+                    },
                     colors = qoSwitchColors(),
                 )
             }
@@ -179,7 +204,8 @@ fun SafetyScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                val badgeActive = safety.backgroundMonitoringEnabled && isConnected
+                val badgeActive = safety.backgroundMonitoringEnabled && isMonitorServiceRunning && isConnected
+                val serviceReadyWaiting = safety.backgroundMonitoringEnabled && isMonitorServiceRunning && !isConnected
                 Surface(
                     shape = CircleShape,
                     color = colors.secondarySurface,
@@ -203,7 +229,12 @@ fun SafetyScreen(
                                 ),
                         )
                         Text(
-                            text = if (badgeActive) "Active" else if (safety.backgroundMonitoringEnabled) "Waiting BLE" else "Paused",
+                            text = when {
+                                badgeActive -> "Active"
+                                serviceReadyWaiting -> "Service On • Waiting BLE"
+                                safety.backgroundMonitoringEnabled -> "Starting Service..."
+                                else -> "Paused"
+                            },
                             fontSize = 11.sp,
                             color = if (badgeActive) colors.emerald else colors.secondaryText,
                         )
@@ -432,6 +463,11 @@ fun SafetyScreen(
                 )
             }
 
+            val parsedArm = armInput.toDoubleOrNull()
+            val parsedBelow = idleBelowInput.toDoubleOrNull()
+            val thresholdOrderValid = parsedArm != null && parsedBelow != null &&
+                parsedArm >= 1.0 && parsedBelow >= 0.0 && parsedBelow < parsedArm
+
             Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -441,10 +477,13 @@ fun SafetyScreen(
                     value = armInput,
                     onValueChange = { v ->
                         armInput = v
-                        v.toDoubleOrNull()?.takeIf { it >= 1.0 }?.let { w ->
-                            onUpdateSafety { it.copy(idleArmAboveWatts = w) }
+                        val newArm = v.toDoubleOrNull()
+                        val curBelow = idleBelowInput.toDoubleOrNull() ?: safety.idleBelowWatts
+                        if (newArm != null && newArm >= 1.0 && curBelow >= 0.0 && curBelow < newArm) {
+                            onUpdateSafety { it.copy(idleArmAboveWatts = newArm, idleBelowWatts = curBelow) }
                         }
                     },
+                    isError = parsedArm == null || (parsedBelow != null && parsedBelow >= parsedArm),
                     label = { Text("Arm > W", fontSize = 11.sp) },
                     textStyle = ObsidianStyles.TabularBody,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -456,10 +495,13 @@ fun SafetyScreen(
                     value = idleBelowInput,
                     onValueChange = { v ->
                         idleBelowInput = v
-                        v.toDoubleOrNull()?.takeIf { it >= 0.0 }?.let { w ->
-                            onUpdateSafety { it.copy(idleBelowWatts = w) }
+                        val newBelow = v.toDoubleOrNull()
+                        val curArm = armInput.toDoubleOrNull() ?: safety.idleArmAboveWatts
+                        if (newBelow != null && newBelow >= 0.0 && curArm >= 1.0 && newBelow < curArm) {
+                            onUpdateSafety { it.copy(idleBelowWatts = newBelow, idleArmAboveWatts = curArm) }
                         }
                     },
+                    isError = parsedBelow == null || (parsedArm != null && parsedBelow >= parsedArm),
                     label = { Text("Idle < W", fontSize = 11.sp) },
                     textStyle = ObsidianStyles.TabularBody,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -481,6 +523,14 @@ fun SafetyScreen(
                     singleLine = true,
                     colors = obsidianFieldColors(),
                     modifier = Modifier.weight(1f),
+                )
+            }
+            if (!thresholdOrderValid) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Idle < W must be strictly lower than Arm > W to arm and trigger properly.",
+                    fontSize = 11.sp,
+                    color = colors.coralRose,
                 )
             }
         }

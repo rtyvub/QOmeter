@@ -77,7 +77,7 @@ sequenceDiagram
 
 <br/>
 
-1. **Download:** Install **`QOmeter-v0.3.0.apk` (~1.6 MB)** from [**Releases**](https://github.com/rtyvub/QOmeter/releases) (universal APK for Android 8.0+).
+1. **Download:** Install **`QOmeter-v0.4.0.apk` (~1.7 MB)** from [**Releases**](https://github.com/rtyvub/QOmeter/releases) (universal APK for Android 8.0+).
 2. **Pair:** Hold the plug button **~10 seconds** until the LED flashes fast (`QUBO_P_`). Open **Setup -> Scan BLE**, pick your plug, enter your 2.4 GHz Wi-Fi, and tap **Pair Plug & Save Key** (the 16-char key is generated and encrypted via Android Keystore automatically).
 3. **Revert Anytime:** Stock firmware stays untouched. Holding the plug button 10 seconds resets it back for the official Qubo app.
 
@@ -102,16 +102,17 @@ sequenceDiagram
 ### Stack Summary
 - **GATT (`000000dd` / `0000ee01`):** `dd01` model string, `dd02` encrypted relay ON/OFF, `dd03` vendor state (`S_01`/`S_06`/`E_05`), `dd04` live CSV or `"0"`, `ee01` Wi-Fi + AES key provisioning.
 - **Encryption:** AES-128-ECB (`AES/ECB/NoPadding`, space-padded 16-byte blocks); credentials saved via Jetpack DataStore `1.3.0` + Google Tink `AeadSerializer` (`AES256_GCM`).
-- **Database:** Room SQLite (`WAL` mode, 5-sample batched transactions, immediate trip flush, `MIGRATION_1_2` voltage columns, 14-day raw sample pruning).
+- **Database:** Room SQLite (`WAL` mode, 5-sample transactional batches retained until DB commit, keyset-paginated 2,000-row CSV export, exported schema + `MIGRATION_1_2`, 14-day raw sample pruning).
 
 ### Build From Source
 ```bash
 git clone https://github.com/rtyvub/QOmeter.git
 cd QOmeter/android
 
-./gradlew testDebugUnitTest   # 18 JVM unit tests
+./gradlew testDebugUnitTest   # Regression & protocol unit test suite
+./gradlew lintDebug
 ./gradlew assembleDebug
-./gradlew assembleRelease     # Reads android/keystore.properties or QOMETER_KEYSTORE_* env vars
+./gradlew assembleRelease     # Requires android/keystore.properties or QOMETER_KEYSTORE_* env vars
 ```
 
 </details>

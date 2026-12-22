@@ -8,7 +8,8 @@
 
 ## 2. How Permissions Are Used
 - **Bluetooth (`BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, or Location on Android 8-11):** Used strictly to find nearby compatible smart plugs (`QBO_P_` / `QUBO_P_`) and read or toggle them directly over local BLE. On Android 12+, `BLUETOOTH_SCAN` sets `neverForLocation`.
-- **Notifications (`POST_NOTIFICATIONS`) & Connected Device Service:** Optional permissions used only when you turn on **Continuous Home Monitoring** or safety alerts (Overload, Idle Cutoff, Cycle Done, Countdown Timer).
+- **Notifications (`POST_NOTIFICATIONS`) & Connected Device Service:** Optional permissions requested only if you enable **Continuous Home Monitoring** or safety alerts (Overload, Idle Cutoff, Cycle Done, Countdown Timer). Declining notifications never blocks Bluetooth plug control or live readings.
+- **On-Demand Wi-Fi Detection (`ACCESS_FINE_LOCATION` + `ACCESS_WIFI_STATE`):** Requested on Android 12+ **only** when you manually tap **Detect** next to the `2.4 GHz Wi-Fi Name` input during plug setup, solely so Android can show nearby 2.4 GHz SSIDs without manual typing. Never requested at app startup and never stored or transmitted.
 - **Vibration (`VIBRATE`):** Used for physical tap and relay confirmation haptics.
 
 ## 3. Wi-Fi Credentials and Local Security Keys
@@ -18,5 +19,5 @@
 
 ## 4. Usage Logs and Deletion
 - Live wattage, voltage, current, and daily billing summaries are stored locally inside `qometer.db` (SQLite) on your device. Raw samples older than 14 days are pruned automatically.
-- Nothing leaves your device unless you manually tap **Export CSV** in the History tab and choose a destination.
-- Uninstalling QOmeter permanently deletes all stored logs and keys from your device.
+- Nothing leaves your device unless you manually tap **Export CSV** (streamed in bounded 2,000-row pages) in the History tab and choose a destination.
+- You can erase your saved pairing key and local history anytime via **Setup -> Device Diagnostics -> Forget Saved Plug & Clear Logs**, or uninstall QOmeter to remove everything permanently.

@@ -7,8 +7,10 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 class BleScanner(context: Context) {
@@ -20,7 +22,7 @@ class BleScanner(context: Context) {
      * or `QUBO_P_` name prefixes. Never filters by hardcoded MAC OUI.
      */
     @SuppressLint("MissingPermission")
-    fun scanQuboPlugs(): Flow<List<DiscoveredPlug>> = callbackFlow {
+    fun scanQuboPlugs(timeoutMs: Long = DEFAULT_SCAN_TIMEOUT_MS): Flow<List<DiscoveredPlug>> = callbackFlow {
         val adapter = bluetoothManager.adapter
         val scanner = adapter?.bluetoothLeScanner
         if (adapter == null || !adapter.isEnabled || scanner == null) {
@@ -56,12 +58,24 @@ class BleScanner(context: Context) {
 
         scanner.startScan(null, settings, callback)
 
+        val timeoutJob = if (timeoutMs > 0L) {
+            launch {
+                delay(timeoutMs)
+                close()
+            }
+        } else {
+            null
+        }
+
         awaitClose {
+            timeoutJob?.cancel()
             runCatching { scanner.stopScan(callback) }
         }
     }
 
     companion object {
+        const val DEFAULT_SCAN_TIMEOUT_MS = 30_000L
+
         fun isQuboPlugName(name: String?): Boolean {
             if (name.isNullOrBlank()) return false
             return name.contains("QBO_P_") || name.contains("QUBO_P_")

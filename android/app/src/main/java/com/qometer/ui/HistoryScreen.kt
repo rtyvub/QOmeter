@@ -67,6 +67,7 @@ fun HistoryScreen(
     uiState: HistoryUiState,
     onSelectRange: (HistoryRange) -> Unit,
     onExportCsvToUri: (android.net.Uri) -> Unit,
+    onClearExportMessage: () -> Unit = {},
 ) {
     val colors = QOTheme.colors
     val exportLauncher = rememberLauncherForActivityResult(
@@ -120,7 +121,27 @@ fun HistoryScreen(
     }
 
     val periodKwh = bars.sumOf { it.kwh }
-    val periodCost = TariffCalculator.energyCostInr(periodKwh, uiState.tariffConfig)
+    val periodCost = when (uiState.range) {
+        HistoryRange.DAY -> uiState.todayCostInr
+        HistoryRange.WEEK -> {
+            val today = LocalDate.now()
+            val todayKey = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+            val byDay = uiState.weekDays.associateBy { it.dayKey }
+            (6 downTo 0).sumOf { offset ->
+                val key = today.minusDays(offset.toLong()).format(DateTimeFormatter.ISO_LOCAL_DATE)
+                if (key == todayKey) uiState.todayCostInr else (byDay[key]?.costInr ?: 0.0)
+            }
+        }
+        HistoryRange.MONTH -> {
+            val today = LocalDate.now()
+            val todayKey = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+            val byDay = uiState.monthDays.associateBy { it.dayKey }
+            (29 downTo 0).sumOf { offset ->
+                val key = today.minusDays(offset.toLong()).format(DateTimeFormatter.ISO_LOCAL_DATE)
+                if (key == todayKey) uiState.todayCostInr else (byDay[key]?.costInr ?: 0.0)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -167,7 +188,16 @@ fun HistoryScreen(
                 borderColor = colors.glacierBlue.copy(alpha = 0.5f),
                 contentPadding = PaddingValues(12.dp),
             ) {
-                Text(msg, fontSize = 13.sp, color = colors.primaryText)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(msg, fontSize = 13.sp, color = colors.primaryText, modifier = Modifier.weight(1f))
+                    androidx.compose.material3.TextButton(onClick = onClearExportMessage) {
+                        Text("Dismiss", fontSize = 12.sp, color = colors.glacierBlue)
+                    }
+                }
             }
         }
 

@@ -129,12 +129,24 @@ class SecurePlugStore(
         }
     }
 
+    suspend fun updateTariff(transform: (TariffConfig) -> TariffConfig) {
+        dataStore.updateData { it.copy(tariff = transform(it.tariff)) }
+    }
+
     suspend fun updateTariff(tariff: TariffConfig) {
         dataStore.updateData { it.copy(tariff = tariff) }
     }
 
+    suspend fun updateSafety(transform: (SafetyConfig) -> SafetyConfig) {
+        dataStore.updateData { it.copy(safety = transform(it.safety)) }
+    }
+
     suspend fun updateSafety(safety: SafetyConfig) {
         dataStore.updateData { it.copy(safety = safety) }
+    }
+
+    suspend fun updateCalibration(transform: (CalibrationConfig) -> CalibrationConfig) {
+        dataStore.updateData { it.copy(calibration = transform(it.calibration)) }
     }
 
     suspend fun updateCalibration(calibration: CalibrationConfig) {

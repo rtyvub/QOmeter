@@ -1,0 +1,275 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 2,
+    "identityHash": "f71153ad94d036a2b8fb1c3f3dbbaab1",
+    "entities": [
+      {
+        "tableName": "power_samples",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `timestampUtcMs` INTEGER NOT NULL, `rawWatts` REAL NOT NULL, `calibratedWatts` REAL NOT NULL, `voltageVolts` REAL, `currentAmps` REAL NOT NULL, `relayOn` INTEGER NOT NULL, `syncedToBridge` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestampUtcMs",
+            "columnName": "timestampUtcMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "rawWatts",
+            "columnName": "rawWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "calibratedWatts",
+            "columnName": "calibratedWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "voltageVolts",
+            "columnName": "voltageVolts",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "currentAmps",
+            "columnName": "currentAmps",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "relayOn",
+            "columnName": "relayOn",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "syncedToBridge",
+            "columnName": "syncedToBridge",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_power_samples_timestampUtcMs",
+            "unique": false,
+            "columnNames": [
+              "timestampUtcMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_power_samples_timestampUtcMs` ON `${TABLE_NAME}` (`timestampUtcMs`)"
+          },
+          {
+            "name": "index_power_samples_syncedToBridge",
+            "unique": false,
+            "columnNames": [
+              "syncedToBridge"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_power_samples_syncedToBridge` ON `${TABLE_NAME}` (`syncedToBridge`)"
+          }
+        ]
+      },
+      {
+        "tableName": "hourly_stats",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`hourStartUtcMs` INTEGER NOT NULL, `totalWh` REAL NOT NULL, `avgWatts` REAL NOT NULL, `maxWatts` REAL NOT NULL, `minWatts` REAL NOT NULL, `onSeconds` INTEGER NOT NULL, `monitoredSeconds` INTEGER NOT NULL, `costInr` REAL NOT NULL, `syncedToBridge` INTEGER NOT NULL, PRIMARY KEY(`hourStartUtcMs`))",
+        "fields": [
+          {
+            "fieldPath": "hourStartUtcMs",
+            "columnName": "hourStartUtcMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalWh",
+            "columnName": "totalWh",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "avgWatts",
+            "columnName": "avgWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxWatts",
+            "columnName": "maxWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minWatts",
+            "columnName": "minWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "onSeconds",
+            "columnName": "onSeconds",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "monitoredSeconds",
+            "columnName": "monitoredSeconds",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "costInr",
+            "columnName": "costInr",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "syncedToBridge",
+            "columnName": "syncedToBridge",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "hourStartUtcMs"
+          ]
+        }
+      },
+      {
+        "tableName": "daily_stats",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`dayKey` TEXT NOT NULL, `totalWh` REAL NOT NULL, `avgWatts` REAL NOT NULL, `maxWatts` REAL NOT NULL, `onSeconds` INTEGER NOT NULL, `monitoredSeconds` INTEGER NOT NULL, `costInr` REAL NOT NULL, `syncedToBridge` INTEGER NOT NULL, `minVoltageVolts` REAL, `maxVoltageVolts` REAL, PRIMARY KEY(`dayKey`))",
+        "fields": [
+          {
+            "fieldPath": "dayKey",
+            "columnName": "dayKey",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "totalWh",
+            "columnName": "totalWh",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "avgWatts",
+            "columnName": "avgWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxWatts",
+            "columnName": "maxWatts",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "onSeconds",
+            "columnName": "onSeconds",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "monitoredSeconds",
+            "columnName": "monitoredSeconds",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "costInr",
+            "columnName": "costInr",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "syncedToBridge",
+            "columnName": "syncedToBridge",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minVoltageVolts",
+            "columnName": "minVoltageVolts",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "maxVoltageVolts",
+            "columnName": "maxVoltageVolts",
+            "affinity": "REAL"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "dayKey"
+          ]
+        }
+      },
+      {
+        "tableName": "plug_events",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `timestampUtcMs` INTEGER NOT NULL, `eventType` TEXT NOT NULL, `details` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestampUtcMs",
+            "columnName": "timestampUtcMs",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "eventType",
+            "columnName": "eventType",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "details",
+            "columnName": "details",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_plug_events_timestampUtcMs",
+            "unique": false,
+            "columnNames": [
+              "timestampUtcMs"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_plug_events_timestampUtcMs` ON `${TABLE_NAME}` (`timestampUtcMs`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'f71153ad94d036a2b8fb1c3f3dbbaab1')"
+    ]
+  }
+}
